@@ -3465,7 +3465,8 @@ static void row_422(const unsigned char *src,unsigned char *Y,unsigned char *U,u
 #endif
 
 void copy_yuyv_to_planar_yuv_422(unsigned char *framep[3],int stride[3],unsigned char *sdi) {
-	unsigned int render_height = v4l_height & (~7);
+	/* all rows (was & ~7: 640x350 / 720x350 lost the last 6 rows to stale memory) */
+	unsigned int render_height = (unsigned int)v4l_height;
 	unsigned int srcs = v4l_width*2;
 	unsigned int hh = v4l_height>>1;
 	unsigned char *Y,*U,*V;
@@ -3510,7 +3511,8 @@ void copy_yuyv_to_planar_yuv_422(unsigned char *framep[3],int stride[3],unsigned
 }
 
 void copy_uyvy_to_planar_yuv_422(unsigned char *framep[3],int stride[3],unsigned char *sdi) {
-	unsigned int render_height = v4l_height & (~7);
+	/* all rows (was & ~7: 640x350 / 720x350 lost the last 6 rows to stale memory) */
+	unsigned int render_height = (unsigned int)v4l_height;
 	unsigned int srcs = v4l_width*2;
 	unsigned int hh = v4l_height>>1;
 	unsigned char *Y,*U,*V;
@@ -3555,8 +3557,21 @@ void copy_uyvy_to_planar_yuv_422(unsigned char *framep[3],int stride[3],unsigned
 
 }
 
+/* rows the 4:2:0 converters cannot fill (their loops step 2 or 4 rows): black, so the
+ * live feed / encoder never sees uninitialised memory there */
+static void blank_rows_420(unsigned char *framep[3],int stride[3],unsigned int from) {
+	for (unsigned int y=from;y < (unsigned int)v4l_height;y++)
+		memset(framep[0] + (y * stride[0]),16,(size_t)v4l_width);
+	for (unsigned int y=(from+1)>>1;y < (unsigned int)(v4l_height>>1);y++) {
+		memset(framep[1] + (y * stride[1]),128,(size_t)(v4l_width>>1));
+		memset(framep[2] + (y * stride[2]),128,(size_t)(v4l_width>>1));
+	}
+}
+
 void copy_yuyv_to_planar_yuv_420(unsigned char *framep[3],int stride[3],unsigned char *sdi) {
-	unsigned int render_height = v4l_height & (~7);
+	/* interlaced: 4 rows per step (two per field), progressive: 2 (was & ~7 for all) */
+	unsigned int render_height = (v4l_interlaced >= 0) ? ((unsigned int)v4l_height & ~3u) : ((unsigned int)v4l_height & ~1u);
+	if (render_height < (unsigned int)v4l_height) blank_rows_420(framep,stride,render_height);
 	unsigned int srcs = v4l_width*2;
 	unsigned int hh = v4l_height>>1;
 	unsigned char *Y,*U,*V;
@@ -3616,7 +3631,9 @@ void copy_yuyv_to_planar_yuv_420(unsigned char *framep[3],int stride[3],unsigned
 }
 
 void copy_uyvy_to_planar_yuv_420(unsigned char *framep[3],int stride[3],unsigned char *sdi) {
-	unsigned int render_height = v4l_height & (~7);
+	/* interlaced: 4 rows per step (two per field), progressive: 2 (was & ~7 for all) */
+	unsigned int render_height = (v4l_interlaced >= 0) ? ((unsigned int)v4l_height & ~3u) : ((unsigned int)v4l_height & ~1u);
+	if (render_height < (unsigned int)v4l_height) blank_rows_420(framep,stride,render_height);
 	unsigned int srcs = v4l_width*2;
 	unsigned int hh = v4l_height>>1;
 	unsigned char *Y,*U,*V;
