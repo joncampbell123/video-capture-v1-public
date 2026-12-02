@@ -274,6 +274,9 @@ static int			v4l_interlaced_woven = 0;
 static bool			v4l_std_625 = false; /* current standard is 625/50 (V4L2_FIELD_INTERLACED = top field first) */
 static bool			v4l_std_known = false; /* VIDIOC_G_STD worked (analog TV input) */
 static int			v4l_framesize = 0;
+/* -codec huffyuv-rgb: the driver delivers RGB24 and HuffYUV records RGB (else the 4:2:2
+ * fallback with v4l_capture_rgb false) */
+static bool			v4l_capture_rgb = false;
 static int			v4l_stride = 720;
 static int			v4l_width_stride = 720;
 static int			v4l_buffers = 0;
@@ -820,7 +823,7 @@ static void open_avi_file() {
 		codec_id = AV_CODEC_ID_MPEG2VIDEO;
 	else if (want_codec_sel == "huffyuv")
 		codec_id = AV_CODEC_ID_FFVHUFF; /* HuffYUV only supports RGB or 4:2:2 YUV, anything else needs FFMPEG's variant of it */
-	else if (want_codec_sel == "huffyuv-422")
+	else if (want_codec_sel == "huffyuv-422" || want_codec_sel == "huffyuv-rgb")
 		codec_id = AV_CODEC_ID_HUFFYUV; /* HuffYUV supports RGB or 4:2:2 YUV, this works fine */
 	else if (want_codec_sel == "utvideo" || want_codec_sel == "utvideo-422")
 		codec_id = AV_CODEC_ID_UTVIDEO;
@@ -946,6 +949,8 @@ static void open_avi_file() {
 		fmp4_context->hw_frames_ctx = av_buffer_ref(vaapi_frames);
 		fmp4_context->rc_max_rate = fmp4_context->bit_rate;
 	}
+	else if (v4l_capture_rgb && codec_id == AV_CODEC_ID_HUFFYUV)
+		fmp4_context->pix_fmt = AV_PIX_FMT_RGB24;	/* HuffYUV RGB (biBitCount 24) */
 	else if (v4l_codec_yshr == 0)
 		fmp4_context->pix_fmt = jpeg_yuv ? AV_PIX_FMT_YUVJ422P : AV_PIX_FMT_YUV422P;
 	else
@@ -1336,6 +1341,10 @@ static void open_avi_file() {
 		AVI_vbi_video_fmt.biHeight = vbi_enc_height;
 		AVI_vbi_video_fmt.biPlanes = 1;
 		AVI_vbi_video_fmt.biBitCount = AVI_video_fmt.biBitCount;
+		/* HuffYUV tells RGB from YUV by the bit count: the VBI stream is always YUV */
+		if ((codec_id == AV_CODEC_ID_HUFFYUV || codec_id == AV_CODEC_ID_FFVHUFF || codec_id == AV_CODEC_ID_UTVIDEO) &&
+			fmp4_vbi_context != NULL && fmp4_vbi_context->bits_per_coded_sample > 0)
+			AVI_vbi_video_fmt.biBitCount = fmp4_vbi_context->bits_per_coded_sample;
 		AVI_vbi_video_fmt.biCompression = AVI_video_fmt.biCompression;
 		AVI_vbi_video_fmt.biSizeImage = vbi_width * vbi_enc_height * 3;
 		AVI_vbi_video_fmt.biXPelsPerMeter = 0;
@@ -1586,6 +1595,7 @@ static void help() {
 	fprintf(stderr,"                                                 h265-vaapi    H.265/HEVC 4:2:0, VAAPI hardware\n");
 	fprintf(stderr,"                                                 huffyuv       HuffYUV 4:2:0\n");
 	fprintf(stderr,"                                                 huffyuv-422   HuffYUV 4:2:2\n");
+	fprintf(stderr,"                                                 huffyuv-rgb   HuffYUV RGB if the driver delivers RGB24, else 4:2:2\n");
 	fprintf(stderr,"                                                 utvideo       Ut Video 4:2:0\n");
 	fprintf(stderr,"                                                 utvideo-422   Ut Video 4:2:2\n");
 	fprintf(stderr,"    -vbi                                   Also capture & record VBI\n");
@@ -2835,7 +2845,11 @@ int open_v4l() {
 		fprintf(stderr,"  format='%s'\n",tmp);
 
 		{
-			uint32_t tf[] = {V4L2_PIX_FMT_YUYV,V4L2_PIX_FMT_UYVY};
+			uint32_t tf_yuv[] = {V4L2_PIX_FMT_YUYV,V4L2_PIX_FMT_UYVY};
+			uint32_t tf_rgb[] = {V4L2_PIX_FMT_RGB24,V4L2_PIX_FMT_YUYV,V4L2_PIX_FMT_UYVY};
+			const bool try_rgb = (want_codec_sel == "huffyuv-rgb");
+			uint32_t *tf = try_rgb ? tf_rgb : tf_yuv;
+			const unsigned int ntf = try_rgb ? 3 : 2;
 			int i=0;
 
 			do {
@@ -2856,14 +2870,14 @@ int open_v4l() {
 				else
 					v4l_fmt.fmt.pix.field = V4L2_FIELD_NONE;
 #endif
-				v4l_fmt.fmt.pix.bytesperline = final_width * 2;
+				v4l_fmt.fmt.pix.bytesperline = final_width * (tf[i] == V4L2_PIX_FMT_RGB24 ? 3 : 2);
 				v4l_fmt.fmt.pix.sizeimage = v4l_fmt.fmt.pix.bytesperline * v4l_height;
 				v4l_fmt.fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
 				*((uint32_t*)tmp) = tf[i]; tmp[4] = 0;
 				if (ioctl(v4l_fd,VIDIOC_S_FMT,&v4l_fmt) < 0) {
 					fprintf(stderr,"Unable to set format %s, %s\n",tmp,strerror(errno));
 					/* try another */
-					if (++i >= (sizeof(tf)/sizeof(tf[0]))) goto fail;
+					if ((unsigned int)++i >= ntf) goto fail;
 				}
 				else {
 					fprintf(stderr,"Set format to '%s'\n",tmp);
@@ -2905,8 +2919,17 @@ int open_v4l() {
 		 * encoder may be set up before that) */
 		v4l_set_field_order(v4l_fmt.fmt.pix.field);
 
+		/* huffyuv-rgb: RGB only if the driver really delivers RGB24 (S_FMT may succeed
+		 * with another format); the live feed then gets 4:2:2 converted from it */
+		v4l_capture_rgb = (want_codec_sel == "huffyuv-rgb" && v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB24);
+		if (want_codec_sel == "huffyuv-rgb" && !v4l_capture_rgb)
+			fprintf(stderr,"huffyuv-rgb: the driver has no RGB24 for this input: HuffYUV 4:2:2\n");
+
         /* FIXME: FFMPEG doesn't encode mpeg4 4:2:2? */
-		if ((want_codec_sel == "mpeg2-422" || want_codec_sel == "h264-422" || want_codec_sel == "h265-422" || want_codec_sel == "huffyuv-422" || want_codec_sel == "utvideo-422") && (v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY)) {
+		if (v4l_capture_rgb) {
+			v4l_codec_yshr = 0;
+		}
+		else if ((want_codec_sel == "mpeg2-422" || want_codec_sel == "h264-422" || want_codec_sel == "h265-422" || want_codec_sel == "huffyuv-422" || want_codec_sel == "huffyuv-rgb" || want_codec_sel == "utvideo-422") && (v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY)) {
 			v4l_codec_yshr = 0;
 		}
 		else {
@@ -2916,7 +2939,7 @@ int open_v4l() {
 		fprintf(stderr,"new size=%u bpline=%u recording-as=%s wantcodec=%s\n",
 				v4l_fmt.fmt.pix.sizeimage,
 				v4l_fmt.fmt.pix.bytesperline,
-                v4l_codec_yshr==1?"4:2:0":"4:2:2",
+                v4l_capture_rgb ? "RGB" : v4l_codec_yshr==1?"4:2:0":"4:2:2",
                 want_codec_sel.c_str());
 
 		v4l_width = v4l_fmt.fmt.pix.width;
@@ -3228,7 +3251,10 @@ parm_done:
 		xx->this_generation = ++live_shm_gen;
 		xx->audio_channels = audio_channels;
 		xx->audio_rate = audio_rate;
-		xx->frame_size = (v4l_width_stride * v4l_height) + ((v4l_width_stride>>1) * (v4l_height>>v4l_codec_yshr) * 2);
+		if (v4l_capture_rgb)	/* RGB capture: the live feed shows the RGB itself */
+			xx->frame_size = v4l_width_stride * v4l_height * 4;
+		else
+			xx->frame_size = (v4l_width_stride * v4l_height) + ((v4l_width_stride>>1) * (v4l_height>>v4l_codec_yshr) * 2);
 		xx->in = 0;
 
 		/* raw VBI for display goes at the end of the segment, after the frame slots */
@@ -3257,7 +3283,7 @@ parm_done:
 		}
 
 		if (v4l_codec_yshr == 0)
-			xx->color_fmt = LIVE_COLOR_FMT_YUV422;	
+			xx->color_fmt = v4l_capture_rgb ? LIVE_COLOR_FMT_RGB32 : LIVE_COLOR_FMT_YUV422;
 		else
 			xx->color_fmt = LIVE_COLOR_FMT_YUV420;
 
@@ -3463,6 +3489,22 @@ static void row_422(const unsigned char *src,unsigned char *Y,unsigned char *U,u
 #else
 #define row_422 row_422_c
 #endif
+
+/* RGB24 (R G B per pixel, v4l_stride bytes per row) -> the live feed's RGB32 (B G R X per
+ * pixel, as X11 and XVideo AR24 want it), dst_stride in pixels */
+void copy_rgb24_to_live_rgb32(unsigned char *dst,unsigned int dst_stride,const unsigned char *sdi) {
+	for (unsigned int y=0;y < (unsigned int)v4l_height;y++) {
+		const unsigned char *s = sdi + ((size_t)y * v4l_stride);
+		unsigned char *d = dst + ((size_t)y * dst_stride * 4);
+
+		for (unsigned int x=0;x < (unsigned int)v4l_width;x++,s += 3,d += 4) {
+			d[0] = s[2];
+			d[1] = s[1];
+			d[2] = s[0];
+			d[3] = 0xFF;
+		}
+	}
+}
 
 void copy_yuyv_to_planar_yuv_422(unsigned char *framep[3],int stride[3],unsigned char *sdi) {
 	/* all rows (was & ~7: 640x350 / 720x350 lost the last 6 rows to stale memory) */
@@ -3889,6 +3931,10 @@ int main(int argc,char **argv) {
 			return 1;
 		}
 
+		/* huffyuv-rgb: RGB32 frames in the live feed, 8.3 MB at 1080p: room for two */
+		if (want_codec_sel == "huffyuv-rgb" && live_shm_size_req < (size_t)24*1024*1024)
+			live_shm_size_req = (size_t)24*1024*1024;
+
 		if (ftruncate(live_shm_fd,live_shm_size_req) < 0) {
 			shm_unlink(live_shm_name.c_str());
 			close(live_shm_fd);
@@ -4053,6 +4099,9 @@ int main(int argc,char **argv) {
 						 * Video capture with depth? */
 						copy_grey_to_planar_y(av_frame->data,av_frame->linesize,ptr);
 					}
+					else if (v4l_capture_rgb) {
+						copy_rgb24_to_live_rgb32(av_frame->data[0],(unsigned int)v4l_width_stride,ptr);
+					}
 					else if (v4l_codec_yshr == 0) {
 						if (v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV)
 							copy_yuyv_to_planar_yuv_422(av_frame->data,av_frame->linesize,ptr);
@@ -4103,7 +4152,10 @@ int main(int argc,char **argv) {
 					av_frame->data[2] = av_frame->data[1] + ((v4l_width_stride/2) * (v4l_height>>v4l_codec_yshr));
 					av_frame->linesize[2] = v4l_width_stride >> 1;
 
-					if (v4l_codec_yshr == 0) {
+					if (v4l_capture_rgb) {
+						/* no live feed: the encoder takes the RGB frame directly */
+					}
+					else if (v4l_codec_yshr == 0) {
 						if (v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV)
 							copy_yuyv_to_planar_yuv_422(av_frame->data,av_frame->linesize,ptr);
 						else if (v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY)
@@ -4172,8 +4224,22 @@ int main(int argc,char **argv) {
 						else if (fmp4_copies_input && av_frame->buf[0] == NULL)
 							av_frame->buf[0] = av_buffer_create(av_frame->data[0],
 								(int)(v4l_width_stride * v4l_height * 2),no_free,NULL,0);
+						/* HuffYUV RGB: the packed RGB24 capture buffer itself (libavcodec
+						 * copies it: not reference counted, requeued after this) */
+						AVFrame *rgb_frame = NULL;
+						if (v4l_capture_rgb && fmp4_context->pix_fmt == AV_PIX_FMT_RGB24 &&
+							(rgb_frame = av_frame_alloc()) != NULL) {
+							rgb_frame->format = AV_PIX_FMT_RGB24;
+							rgb_frame->width = v4l_width;
+							rgb_frame->height = v4l_height;
+							rgb_frame->data[0] = ptr;
+							rgb_frame->linesize[0] = v4l_stride;
+							rgb_frame->pts = av_frame->pts;
+							frame_set_info(rgb_frame,effective_v4l_interlaced() >= 0,effective_v4l_interlaced() == 0,
+								(avi_frame_counter % AVI_FRAMES_PER_GROUP) == 0);
+						}
 						if ((!fmp4_vaapi || hw_frame != NULL) &&
-							avcodec_send_frame(fmp4_context,hw_frame ? hw_frame : av_frame) >= 0) {
+							avcodec_send_frame(fmp4_context,hw_frame ? hw_frame : rgb_frame ? rgb_frame : av_frame) >= 0) {
 							rd = 0;
 							if (avcodec_receive_packet(fmp4_context,pkt) >= 0) {
 								rd = pkt->size;
@@ -4221,6 +4287,7 @@ int main(int argc,char **argv) {
 						av_packet_unref(pkt);
 						av_packet_free(&pkt);
 						av_frame_free(&hw_frame);
+						av_frame_free(&rgb_frame);
 						avi_frame_counter++;
 					}
 				}

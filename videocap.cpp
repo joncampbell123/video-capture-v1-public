@@ -382,6 +382,9 @@ bool				client_area_xvideo = 0;
 bool				client_area_shm = 0;
 int				client_area_depth = 0;
 int				client_area_fmt_id = 0;
+int				client_area_xv_rgb_id = -1;	/* the port's packed 32-bit RGB (AR24/XR24), or -1 */
+bool				client_area_want_rgb = false;	/* the live feed currently sends RGB32 */
+bool				client_area_rgb = false;	/* the Xv image is the RGB format */
 int				client_area_visual_id = 0;
 int				client_area_y_plane_index,client_area_u_plane_index,client_area_v_plane_index;
 XvImageFormatValues		client_area_xv_format;
@@ -2319,12 +2322,73 @@ bool put_live_frame_on_screen(InputManager *input,bool force_redraw/*TODO*/) {
 		}
 	}
 
-	if (xx->color_fmt == LIVE_COLOR_FMT_YUV422)
+	if (xx->color_fmt == LIVE_COLOR_FMT_RGB32) {
+		/* RGB capture: packed B G R X */
+		const size_t sstride = (size_t)stride * 4;
+
+		if ((offset + ((size_t)sstride * height)) > input->shmem_size || width > 2048 || height > 2048)
+			return ret;
+		const unsigned char *src = (const unsigned char*)input->shmem + offset;
+
+		client_area_want_rgb = true;
+		client_area_check_source_size(width,height);
+		if (client_area_xvimage && client_area_rgb) {	/* Xv RGB (AR24): as it is */
+			size_t dstride = client_area_xvimage->pitches[0];
+			unsigned char *d = (unsigned char*)client_area_xvimage->data + client_area_xvimage->offsets[0];
+
+			for (y=0;y < height;y++)
+				memcpy(d+(y*dstride),src+(fieldmap(y,field,field_order,height)*sstride),min((size_t)width*4,dstride));
+			ret = true;
+		}
+		else if (client_area_xvimage) {	/* Xv without RGB: to its planar 4:2:0 (BT.601) */
+			size_t dYs = client_area_xvimage->pitches[client_area_y_plane_index];
+			size_t dUs = client_area_xvimage->pitches[client_area_u_plane_index];
+			size_t dVs = client_area_xvimage->pitches[client_area_v_plane_index];
+			unsigned char *dY = (unsigned char*)client_area_xvimage->data + client_area_xvimage->offsets[client_area_y_plane_index];
+			unsigned char *dU = (unsigned char*)client_area_xvimage->data + client_area_xvimage->offsets[client_area_u_plane_index];
+			unsigned char *dV = (unsigned char*)client_area_xvimage->data + client_area_xvimage->offsets[client_area_v_plane_index];
+
+			for (y=0;y < height;y++) {
+				const unsigned char *s = src+(fieldmap(y,field,field_order,height)*sstride);
+				unsigned char *Yr = dY + (y*dYs);
+
+				for (uint32_t x=0;x < width;x++,s += 4)
+					Yr[x] = (unsigned char)(((66*s[2] + 129*s[1] + 25*s[0] + 128) >> 8) + 16);
+				if ((y & 1) == 0) {
+					s = src+(fieldmap(y,field,field_order,height)*sstride);
+					for (uint32_t x=0;(x+1) < width;x += 2,s += 8) {
+						const int r = s[2]+s[6],g = s[1]+s[5],b = s[0]+s[4];
+						dU[(y>>1)*dUs+(x>>1)] = (unsigned char)(((-38*r - 74*g + 112*b + 256) >> 9) + 128);
+						dV[(y>>1)*dVs+(x>>1)] = (unsigned char)(((112*r - 94*g - 18*b + 256) >> 9) + 128);
+					}
+				}
+			}
+			ret = true;
+		}
+		else if (client_area_image && client_area_image->bits_per_pixel == 32) {	/* software: nearest neighbour */
+			const unsigned int w = client_area_video_w,h = client_area_video_h;
+
+			for (unsigned int dy=0;dy < h;dy++) {
+				const unsigned int sy = (dy * source_image_height) / h;
+				const uint32_t *s = (const uint32_t*)(src + (fieldmap(sy,field,field_order,height) * sstride));
+				uint32_t *d = (uint32_t*)((unsigned char*)client_area_image->data +
+					((client_area_video_y + dy) * client_area_image->bytes_per_line) + (client_area_video_x * 4));
+
+				for (unsigned int dx=0;dx < w;dx++)
+					d[dx] = s[(dx * source_image_width) / w];
+			}
+			ret = true;
+		}
+	}
+	else if (xx->color_fmt == LIVE_COLOR_FMT_YUV422)
 		yshr = 0;
 	else if (xx->color_fmt == LIVE_COLOR_FMT_YUV420)
 		yshr = 1;
 	else
 		return ret;
+
+	if (xx->color_fmt != LIVE_COLOR_FMT_RGB32) {
+	client_area_want_rgb = false;
 
 	if ((offset+xx->frame_size) > input->shmem_size)
 		return ret;
@@ -2384,6 +2448,7 @@ bool put_live_frame_on_screen(InputManager *input,bool force_redraw/*TODO*/) {
 			ret = true;
 		}
 	}
+	}	/* YUV */
 
 	std::string status;
 
@@ -3812,6 +3877,7 @@ static gint v4l_codec_dropdown_populate_and_select(GtkWidget *listbox,GtkListSto
 		"h265-vaapi",
 		"huffyuv",
 		"huffyuv-422",
+		"huffyuv-rgb",
 		"utvideo",
 		"utvideo-422",
 		NULL
@@ -5529,8 +5595,9 @@ void client_area_check_source_size(int w,int h) {
 		}
 
 		/* changing the client area does not require reiniting the bitmap.
-		 * changing the source frame size does */
-		if (source_image_width == w && source_image_height == h)
+		 * changing the source frame size does, and so does YUV <-> RGB */
+		if (source_image_width == w && source_image_height == h &&
+			client_area_rgb == (client_area_want_rgb && client_area_xv_rgb_id >= 0))
 			return;
 
 		client_area_free();
@@ -5797,6 +5864,22 @@ bool client_area_alloc_xv_common() {
 
 	client_area_fmt_id = fmt_id;
 	fprintf(stderr,"XVideo: using port %d format 0x%X\n",client_area_xvideo_port,fmt_id);
+
+	/* RGB capture (live feed RGB32 = B G R X bytes): a packed 32-bit RGB format with the
+	 * same layout (GLAMOR: AR24), so RGB frames are shown as they are */
+	client_area_xv_rgb_id = -1;
+	if ((ifmt = XvListImageFormats(client_area_display,(XvPortID)client_area_xvideo_port,&ifmt_count)) != NULL) {
+		for (i=0;i < ifmt_count;i++) {
+			ifmt_exam = ifmt + i;
+			if (ifmt_exam->type == XvRGB && ifmt_exam->format == XvPacked && ifmt_exam->bits_per_pixel == 32 &&
+				ifmt_exam->red_mask == 0xFF0000 && ifmt_exam->green_mask == 0xFF00 && ifmt_exam->blue_mask == 0xFF) {
+				client_area_xv_rgb_id = ifmt_exam->id;
+				fprintf(stderr,"XVideo: RGB format 0x%X for RGB capture\n",client_area_xv_rgb_id);
+				break;
+			}
+		}
+		XFree(ifmt);
+	}
 	return true;
 }
 
@@ -5807,8 +5890,9 @@ bool client_area_alloc_xv_shm() {
 	client_area_shm = 1;
 	client_area_xvideo = 1;
 	memset(&client_area_shminfo,0,sizeof(client_area_shminfo));
+	client_area_rgb = client_area_want_rgb && client_area_xv_rgb_id >= 0;
 	client_area_xvimage = XvShmCreateImage(client_area_display,client_area_xvideo_port,
-		client_area_fmt_id,NULL,
+		client_area_rgb ? client_area_xv_rgb_id : client_area_fmt_id,NULL,
 		source_image_width,source_image_height,&client_area_shminfo);
 	if (client_area_xvimage == NULL) {
 		fprintf(stderr,"Xv SHM create failed\n");
@@ -5891,8 +5975,9 @@ bool client_area_alloc_xv() {
 
 	client_area_shm = 0;
 	client_area_xvideo = 1;
+	client_area_rgb = client_area_want_rgb && client_area_xv_rgb_id >= 0;
 	client_area_xvimage = XvCreateImage(client_area_display,client_area_xvideo_port,
-		client_area_fmt_id,NULL,
+		client_area_rgb ? client_area_xv_rgb_id : client_area_fmt_id,NULL,
 		source_image_width,source_image_height);
 	if (client_area_xvimage == NULL) {
 		fprintf(stderr,"Cannot create non-SHM image\n");

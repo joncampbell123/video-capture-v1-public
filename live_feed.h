@@ -51,4 +51,6 @@ struct live_shm_header {
 
 #define LIVE_COLOR_FMT_YUV420		1
 #define LIVE_COLOR_FMT_YUV422		2
+#define LIVE_COLOR_FMT_RGB32		3	/* packed B G R X per pixel (X11 / XVideo AR24 byte
+						 * order), stride in pixels, 4 bytes per pixel */
 
