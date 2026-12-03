@@ -342,6 +342,7 @@ GtkWidget*			input_dialog_contrast = NULL;
 GtkWidget*			audio_dialog = NULL;
 GtkWidget*			audio_dialog_device = NULL;
 GtkWidget*			audio_dialog_enable = NULL;
+GtkWidget*			audio_dialog_listen = NULL;
 GtkWidget*			ip_dialog = NULL;
 GtkWidget*			ip_dialog_ip_addr = NULL;
 GtkWidget*			ip_dialog_ip_port = NULL;
@@ -4215,6 +4216,58 @@ static gint alsa_dropdown_populate_and_select(GtkWidget *listbox,GtkListStore *l
 	return active;
 }
 
+/* ALSA playback devices for Listen to Audio (one setting for all inputs) */
+static gint alsa_listen_dropdown_populate_and_select(GtkListStore *list) {
+	void **hints,**n;
+	GtkTreeIter iter;
+	gint active = -1;
+	int count = 0;
+
+	gtk_list_store_append(list, &iter);
+	gtk_list_store_set(list, &iter, /*column*/0, "default", /*column*/1, "ALSA default device", -1);
+	if (cfg_audio_monitor_device == "default") active = count;
+	count++;
+
+	if (snd_device_name_hint(-1,"pcm",&hints) == 0) {
+		for (n=hints;*n != NULL;n++) {
+			char *name = snd_device_name_get_hint(*n, "NAME");
+			char *desc = snd_device_name_get_hint(*n, "DESC");
+			char *ioid = snd_device_name_get_hint(*n, "IOID");
+
+			/* no IOID means both directions */
+			if (name != NULL && strcmp(name,"default") && (ioid == NULL || strcasecmp(ioid,"Input"))) {
+				if (desc != NULL) {
+					char *x = strchr(desc,'\n');
+					if (x != NULL) *x = 0;
+				}
+
+				gtk_list_store_append(list, &iter);
+				gtk_list_store_set(list, &iter, /*column*/0, name, /*column*/1, desc?desc:"", -1);
+				if (active < 0 && cfg_audio_monitor_device == name) active = count;
+				count++;
+			}
+
+			free(name);
+			free(desc);
+			free(ioid);
+		}
+
+		snd_device_name_free_hint(hints);
+	}
+	else {
+		fprintf(stderr,"WARNING: Unable to enumerate ALSA\n");
+	}
+
+	/* keep a device that is not listed (unplugged, or typed into videocap.ini) */
+	if (active < 0) {
+		gtk_list_store_append(list, &iter);
+		gtk_list_store_set(list, &iter, /*column*/0, cfg_audio_monitor_device.c_str(), /*column*/1, "(not listed by ALSA)", -1);
+		active = count;
+	}
+
+	return active;
+}
+
 static void update_audio_dialog_from_vars() {
 	GtkTreeModel *model;
 	char tmp[1024];
@@ -4239,6 +4292,13 @@ static void update_audio_dialog_from_vars() {
 	gtk_combo_box_set_model (GTK_COMBO_BOX(audio_dialog_device), model);
 
 	gtk_combo_box_set_active (GTK_COMBO_BOX(audio_dialog_device), active);
+
+	model = GTK_TREE_MODEL(gtk_list_store_new (2, G_TYPE_STRING, G_TYPE_STRING));
+	assert(model != NULL);
+	active = alsa_listen_dropdown_populate_and_select (GTK_LIST_STORE(model));
+	gtk_combo_box_set_model (GTK_COMBO_BOX(audio_dialog_listen), model);
+	g_object_unref (model); /* the combo box holds it */
+	gtk_combo_box_set_active (GTK_COMBO_BOX(audio_dialog_listen), active);
 }
 
 static void update_input_dialog_from_vars() {
@@ -4751,6 +4811,26 @@ static bool update_vars_from_audio_dialog() {
 
 	if (old_audio_device != CurrentInputObj()->audio_device)
 		do_reopen = true;
+
+	/* listening device: the running capture process switches over by itself, no restart */
+	active = gtk_combo_box_get_active (GTK_COMBO_BOX(audio_dialog_listen));
+	model = gtk_combo_box_get_model (GTK_COMBO_BOX(audio_dialog_listen));
+	if (model != NULL && active >= 0) {
+		GtkTreeIter iter;
+		gchar *str = NULL;
+
+		if (gtk_tree_model_iter_nth_child(model,&iter,NULL,active) == TRUE)
+			gtk_tree_model_get(model,&iter,0,&str,-1);
+		if (str != NULL && *str != 0 && cfg_audio_monitor_device != str) {
+			fprintf(stderr,"Listening device is now '%s'\n",str);
+			if (pthread_mutex_lock(&global_mutex) == 0) {
+				cfg_audio_monitor_device = str;
+				CurrentInputObj()->update_monitor();
+				pthread_mutex_unlock(&global_mutex);
+			}
+		}
+		g_free(str);
+	}
 
 	if (do_reopen)
 		CurrentInputObj()->reopen_input();
@@ -5404,6 +5484,29 @@ void create_audio_dialog() {
 
 	label = gtk_label_new ("These audio settings apply only to the currently selected input");
 	gtk_container_add (GTK_CONTAINER(hbox), label);
+
+	gtk_container_add (GTK_CONTAINER(vbox), hbox);
+
+	/* listening device (all inputs) */
+	gtk_container_add (GTK_CONTAINER(vbox), gtk_hseparator_new ());
+
+	hbox = gtk_hbox_new (FALSE, 5);
+
+	label = gtk_label_new ("Listen to Audio plays to (all inputs):");
+	gtk_box_pack_start (GTK_BOX(hbox), label, FALSE, FALSE, 0);
+
+	gtk_container_add (GTK_CONTAINER(vbox), hbox);
+
+	hbox = gtk_hbox_new (FALSE, 0);
+
+	audio_dialog_listen = gtk_combo_box_new ();
+	gtk_container_add (GTK_CONTAINER(hbox), audio_dialog_listen);
+
+	for (int col=0;col < 2;col++) {
+		GtkCellRenderer *cell = gtk_cell_renderer_text_new();
+		gtk_cell_layout_pack_start(GTK_CELL_LAYOUT(audio_dialog_listen), cell, TRUE);
+		gtk_cell_layout_set_attributes(GTK_CELL_LAYOUT(audio_dialog_listen), cell, "text", col, NULL);
+	}
 
 	gtk_container_add (GTK_CONTAINER(vbox), hbox);
 }
