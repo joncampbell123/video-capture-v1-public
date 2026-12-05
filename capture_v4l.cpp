@@ -222,6 +222,17 @@ static volatile int		DIE = 0;
 
 static FILE*			AVI_logfile = NULL;
 
+/* Main loop stall logging: the loop should come around 240 times a second. A pass that
+ * takes longer than STALL_LOG_SECONDS means video buffers go back to the driver late and
+ * ALSA is read late (audio padding, overruns). Logged to stderr and the AVI log with where
+ * the time went: the part before the audio code (V4L frames, conversion, encoding, VBI,
+ * socket), the audio code, or the sleep at the end returning late (the process was not
+ * scheduled, or the whole system stalled). */
+#define STALL_LOG_SECONDS	0.1
+static unsigned long		stall_count = 0;	/* stalls in the current AVI file */
+static double			stall_total = 0;	/* seconds lost to them */
+static double			stall_max = 0;
+
 static int			vbi_fd = -1;
 static int			vbi_width,vbi_height,vbi_stride;
 /* height of the recorded VBI picture: 4:2:0 encoders need an even height (HD raw VBI has
@@ -621,6 +632,9 @@ static void close_avi_file() {
 		{
 			time_t n = time(NULL);
 
+			if (stall_count != 0)
+				fprintf(AVI_logfile,"Main loop stalls: %lu, %.3f seconds in total, longest %.3f seconds\n",
+					stall_count,stall_total,stall_max);
 			fprintf(AVI_logfile,"Capture stopped %s",ctime(&n)); /* ctime() ends with newline */
 		}
 
@@ -1207,6 +1221,8 @@ static void open_avi_file() {
 	assert(AVI_logfile == NULL);
 	string logname = avi_file + ".log";
 	AVI_logfile = fopen(logname.c_str(),"wb");
+	stall_count = 0;
+	stall_total = stall_max = 0;
 	if (AVI_logfile == NULL) {
 		fprintf(stderr,"Failed to open log capture file\n");
 		close_avi_file();
@@ -4036,8 +4052,32 @@ int main(int argc,char **argv) {
 	signal(SIGQUIT,sigma);
 	signal(SIGTERM,sigma);
 
+	double loop_top = -1,loop_audio = -1,loop_end = -1,loop_wake = -1;	/* stall logging (monoNOW) */
+
 	while (!DIE) {
 		update_now_time();
+
+		/* how long did the previous pass take, and where did the time go? */
+		if (loop_top >= 0 && (monoNOW - loop_top) >= STALL_LOG_SECONDS) {
+			const double total = monoNOW - loop_top;
+			const double before_audio = std::max(0.0,loop_audio - loop_top);
+			const double audio = std::max(0.0,loop_end - loop_audio);
+			const double late_wake = std::max(0.0,monoNOW - std::max(loop_end,loop_wake));
+			const double tt = (AVI != NULL) ? std::max(0.0,loop_top - avi_file_start_monotime) : loop_top;
+
+			fprintf(stderr,"Main loop stalled %.3f seconds at %.3f (video/other %.3f, audio %.3f, late wakeup %.3f)\n",
+				total,tt,before_audio,audio,late_wake);
+			if (AVI_logfile != NULL) {
+				fprintf(AVI_logfile,"Main loop stalled %.3f seconds at %.3f (video/other %.3f, audio %.3f, late wakeup %.3f)\n",
+					total,tt,before_audio,audio,late_wake);
+				/* no fflush: a stall is often the disk, and the main thread must not wait on it */
+			}
+			stall_count++;
+			stall_total += total;
+			stall_max = std::max(stall_max,total);
+		}
+		loop_top = loop_audio = loop_end = monoNOW;
+
 		if (sleep_until < NOW) sleep_until = NOW;
 		else if (sleep_until > (NOW+0.1)) sleep_until = NOW+0.1;
 
@@ -4554,6 +4594,9 @@ int main(int argc,char **argv) {
 
 		}
 
+		update_now_time();
+		loop_audio = monoNOW;
+
 		/* ALSA audio */
 		if (alsa_pcm != NULL) {
 			int err;
@@ -4738,6 +4781,10 @@ int main(int argc,char **argv) {
 				}
 			}
 		}
+
+		update_now_time();
+		loop_end = monoNOW;
+		loop_wake = loop_end + std::max(0.0,sleep_until - NOW);	/* when the sleep should return */
 
 		f_sleep_until(sleep_until);
 		sleep_until += 1.0 / 240;
