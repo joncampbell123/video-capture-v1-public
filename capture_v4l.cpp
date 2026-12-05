@@ -53,6 +53,8 @@ using namespace std;
 
 #include <list>
 #include <vector>
+#include <atomic>
+#include "lone_fields.h"
 #include <algorithm>
 #include <string>
 
@@ -197,25 +199,96 @@ static bool			watch_format = false;
  * field interpolated from the field that arrived, so the picture does not flash black */
 static bool			fill_missing_field = false;
 static unsigned long		fill_missing_field_count = 0;	/* since the device was opened */
-/* Lone fields are paired: a lone field is held back, and if the very next buffer is also a
- * lone field the two are woven into one frame. A lone field is half a frame period, so writing
- * each as a frame of its own made the video run ahead of the clock, and the A/V sync code then
- * padded the audio. On an unstable source the card can misread the field parity: the driver
- * then sees two fields of the same parity in a row and returns both as lone fields, 1/60 s
- * apart. So the reported parity is ignored when pairing, and the fields are woven in arrival
- * order (the earlier one becomes the temporally first field of the format's field order).
- * Nothing is dropped: a held field that finds no partner is written (filled in) before the
- * next frame. */
-static std::vector<unsigned char>	lone_hold;		/* the held lone field's frame buffer */
-static std::vector<unsigned char>	lone_pair_buf;		/* frame woven from two lone fields */
-static bool			lone_held = false;
-static bool			lone_held_top = false;
-static uint32_t			lone_held_seq = 0;
-static double			lone_held_framt = -1;
-static unsigned long		lone_paired_opposite = 0;	/* pairs of lone fields reported with opposite parity */
-static unsigned long		lone_paired_same = 0;		/* pairs of lone fields reported with the same parity */
-static unsigned long		lone_isolated = 0;		/* lone fields without a partner, filled in */
-static unsigned long		avi_lone_fields = 0,avi_lone_opposite = 0,avi_lone_same = 0,avi_lone_isolated = 0; /* the same, current AVI file */
+/* lone fields (see lone_fields.h): consecutive lone fields are paired into one frame */
+static lonefield::Pairer	lone_pairer;
+static unsigned long		avi_lone_base[4];		/* lone_pairer counters when the AVI file was opened */
+/* -drop-lone-when-ahead: a filled-in lone field that would put the video more than 3 frames
+ * ahead of the clock is not written, instead of moving the start time (which made the A/V
+ * sync code pad the audio) */
+static bool			drop_lone_when_ahead = false;
+static unsigned long		avi_lone_dropped = 0;
+static unsigned long		avi_stderr_base[2];		/* stderr block count, ms when the AVI file was opened */
+/* -debug-log: write details to the AVI log (every lone field, what was done with it;
+ * where the time went in a main loop stall) */
+static bool			debug_log = false;
+static double			lone_prev_buf_ts = -1;		/* driver timestamp of the previous buffer */
+/* the monotonic clock now, on the same scale as monoNOW, without updating monoNOW */
+static inline double monoNOW_now() { return (double)monotonic_clock_us() / 1000000; }
+
+/* stderr relay. stderr is inherited from videocap and usually ends up in a terminal or a
+ * screen(1) window. A terminal that stops reading (screen waiting on a slow or stuck attached
+ * display, a terminal on a dropped ssh connection, scroll lock) blocks every write once its
+ * small buffer is full, and capture_v4l used to stop with it: the capture loop held up for
+ * up to seconds, the ALSA buffer overran, audio padded. Now fd 2 is a large non-blocking pipe
+ * and a thread copies it to the real stderr; when the terminal blocks only that thread
+ * waits. If the pipe ever fills, messages are lost rather than the capture held up. */
+static int			stderr_real_fd = -1;
+static int			stderr_pipe_r = -1;
+static pthread_t		stderr_thread;
+static std::atomic<bool>	stderr_thread_done(false);
+static std::atomic<unsigned long> stderr_block_count(0);	/* writes to the terminal that took >= 0.1 s */
+static std::atomic<unsigned long> stderr_block_total_ms(0);
+static std::atomic<unsigned long> stderr_block_max_ms(0);
+static std::atomic<unsigned long> stderr_block_last_ms(0);	/* the most recent one */
+
+static void *stderr_relay_proc(void *) {
+	static char buf[65536];
+	for (;;) {
+		ssize_t n = read(stderr_pipe_r,buf,sizeof(buf));
+		if (n == 0) break;
+		if (n < 0) { if (errno == EINTR) continue; break; }
+		const double t0 = monoNOW_now();
+		for (ssize_t o=0;o < n;) {
+			ssize_t w = write(stderr_real_fd,buf + o,(size_t)(n - o));
+			if (w > 0) o += w;
+			else if (w < 0 && errno == EINTR) continue;
+			else { o = n; } /* terminal gone: discard */
+		}
+		const double t = monoNOW_now() - t0;
+		if (t >= 0.1) {
+			const unsigned long ms = (unsigned long)(t * 1000);
+			stderr_block_total_ms += ms;
+			if (ms > stderr_block_max_ms) stderr_block_max_ms = ms;
+			stderr_block_last_ms = ms;
+			stderr_block_count++;
+		}
+	}
+	stderr_thread_done = true;
+	return NULL;
+}
+
+static void stderr_relay_stop(void) {
+	if (stderr_real_fd < 0) return;
+	fflush(stderr);
+	dup2(stderr_real_fd,2);	/* closes the pipe's write end: the thread drains it and sees EOF */
+	for (int i=0;i < 200 && !stderr_thread_done;i++) usleep(10000);	/* at most 2 s for a stuck terminal */
+	if (stderr_thread_done) pthread_join(stderr_thread,NULL);
+	close(stderr_real_fd);
+	stderr_real_fd = -1;
+}
+
+static void stderr_relay_start(void) {
+	struct stat st;
+	int p[2];
+
+	/* only a terminal, pipe or socket can block on a reader; a file or /dev/null cannot */
+	if (fstat(2,&st) != 0 || !(isatty(2) || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)))
+		return;
+	if (pipe2(p,O_CLOEXEC) != 0) return;
+	fcntl(p[1],F_SETPIPE_SZ,1024*1024);
+	if ((stderr_real_fd = fcntl(2,F_DUPFD_CLOEXEC,3)) < 0) { close(p[0]); close(p[1]); return; }
+	stderr_pipe_r = p[0];
+	if (pthread_create(&stderr_thread,NULL,stderr_relay_proc,NULL) != 0) {
+		close(p[0]); close(p[1]); close(stderr_real_fd); stderr_real_fd = -1;
+		return;
+	}
+	/* fd 2 becomes the pipe (not close-on-exec: videocap execs nothing from here, and the
+	 * modprobe/system() children may as well write there too) */
+	dup2(p[1],2);
+	close(p[1]);
+	fcntl(2,F_SETFL,fcntl(2,F_GETFL) | O_NONBLOCK);
+	atexit(stderr_relay_stop);
+}
 static bool			watch_format_events = false;	/* driver sends V4L2_EVENT_SOURCE_CHANGE */
 static double			watch_format_next_check = 0;
 static struct v4l2_pix_format	watch_format_pix;		/* format capture was started with */
@@ -372,69 +445,6 @@ static void v4l_set_field_order(const unsigned int field) {
 	else if (field == V4L2_FIELD_SEQ_BT)
 		{ v4l_interlaced = 1; v4l_interlaced_woven = 0; }
 	/* NONE, TOP, BOTTOM, ALTERNATE (single-field images): progressive */
-}
-
-/* Fill the missing field of a lone-field frame from the field that arrived. Every
- * uncompressed format captured here (YUYV, UYVY, RGB24, GREY) is packed 8-bit, so a byte
- * of a row lines up with the same component in the rows above and below and the
- * average is taken byte by byte. have_top: the top field arrived (else the bottom).
- * woven: rows alternate top/bottom; otherwise one field fills the upper half and the other
- * the lower half (seq_top_first: the top field is the upper half, V4L2_FIELD_SEQ_TB). */
-static inline void avg_row(unsigned char *d,const unsigned char *a,const unsigned char *b,unsigned int n) {
-	for (unsigned int i=0;i < n;i++) d[i] = (unsigned char)(((unsigned int)a[i] + (unsigned int)b[i] + 1u) >> 1u);
-}
-
-static void fill_lone_field(unsigned char *buf,unsigned int stride,unsigned int height,bool have_top,bool woven,bool seq_top_first) {
-	if (height < 2) return;
-	if (woven) {
-		/* missing rows: odd if the top field arrived, even if the bottom one did */
-		for (unsigned int y=have_top?1:0;y < height;y += 2) {
-			unsigned char *d = buf + ((size_t)y * stride);
-			if (y == 0)
-				memcpy(d,d + stride,stride);
-			else if (y + 1 >= height)
-				memcpy(d,d - stride,stride);
-			else
-				avg_row(d,d - stride,d + stride,stride);
-		}
-	}
-	else {
-		/* one field after the other, fh rows each. Bottom line i sits between top
-		 * lines i and i+1, top line i between bottom lines i-1 and i. */
-		const unsigned int fh = height / 2;
-		unsigned char *first = buf,*second = buf + ((size_t)fh * stride);
-		unsigned char *top = seq_top_first ? first : second,*bot = seq_top_first ? second : first;
-		if (fh == 0) return;
-		for (unsigned int i=0;i < fh;i++) {
-			if (have_top) {
-				unsigned char *d = bot + ((size_t)i * stride);
-				const unsigned char *a = top + ((size_t)i * stride);
-				if (i + 1 < fh) avg_row(d,a,a + stride,stride);
-				else memcpy(d,a,stride);
-			}
-			else {
-				unsigned char *d = top + ((size_t)i * stride);
-				const unsigned char *a = bot + ((size_t)i * stride);
-				if (i > 0) avg_row(d,a - stride,a,stride);
-				else memcpy(d,a,stride);
-			}
-		}
-	}
-}
-
-/* copy the rows of one field from src (where it sits as the top or bottom field) to dst
- * (as the top or bottom field), same layout as fill_lone_field */
-static void copy_field_rows(unsigned char *dst,const unsigned char *src,unsigned int stride,unsigned int height,bool src_top,bool dst_top,bool woven,bool seq_top_first) {
-	if (woven) {
-		for (unsigned int ys=src_top?0:1,yd=dst_top?0:1;ys < height && yd < height;ys += 2,yd += 2)
-			memcpy(dst + ((size_t)yd * stride),src + ((size_t)ys * stride),stride);
-	}
-	else {
-		const unsigned int fh = height / 2;
-		const size_t so = (src_top == seq_top_first) ? 0 : (size_t)fh * stride;
-		const size_t dof = (dst_top == seq_top_first) ? 0 : (size_t)fh * stride;
-		memcpy(dst + dof,src + so,(size_t)fh * stride);
-	}
 }
 
 static struct v4l2_capability	v4l_caps;
@@ -669,9 +679,20 @@ static void close_avi_file() {
 			if (stall_count != 0)
 				fprintf(AVI_logfile,"Main loop stalls: %lu, %.3f seconds in total, longest %.3f seconds\n",
 					stall_count,stall_total,stall_max);
-			if (avi_lone_fields != 0)
-				fprintf(AVI_logfile,"Lone fields: %lu; paired into %lu frames (%lu reported with opposite parity, %lu with the same parity); %lu filled in\n",
-					avi_lone_fields,avi_lone_opposite + avi_lone_same,avi_lone_opposite,avi_lone_same,avi_lone_isolated);
+			if (stderr_block_count != avi_stderr_base[0])
+				fprintf(AVI_logfile,"Terminal output (stderr) blocked %lu times, %.3f seconds in total, longest %.3f seconds (the capture did not wait for it)\n",
+					(unsigned long)stderr_block_count - avi_stderr_base[0],
+					(double)((unsigned long)stderr_block_total_ms - avi_stderr_base[1]) / 1000.0,
+					(double)stderr_block_max_ms / 1000.0);
+			{
+				const unsigned long lf = lone_pairer.lone - avi_lone_base[0];
+				const unsigned long lo = lone_pairer.paired_opposite - avi_lone_base[1];
+				const unsigned long ls = lone_pairer.paired_same - avi_lone_base[2];
+				const unsigned long li = lone_pairer.filled - avi_lone_base[3];
+				if (lf != 0)
+					fprintf(AVI_logfile,"Lone fields: %lu; paired into %lu frames (%lu reported with opposite parity, %lu with the same parity); %lu filled in, %lu of them dropped to hold A/V sync\n",
+						lf,lo + ls,lo,ls,li,avi_lone_dropped);
+			}
 			fprintf(AVI_logfile,"Capture stopped %s",ctime(&n)); /* ctime() ends with newline */
 		}
 
@@ -1260,7 +1281,13 @@ static void open_avi_file() {
 	AVI_logfile = fopen(logname.c_str(),"wb");
 	stall_count = 0;
 	stall_total = stall_max = 0;
-	avi_lone_fields = avi_lone_opposite = avi_lone_same = avi_lone_isolated = 0;
+	avi_lone_base[0] = lone_pairer.lone;
+	avi_lone_base[1] = lone_pairer.paired_opposite;
+	avi_lone_base[2] = lone_pairer.paired_same;
+	avi_lone_base[3] = lone_pairer.filled;
+	avi_lone_dropped = 0;
+	avi_stderr_base[0] = stderr_block_count;
+	avi_stderr_base[1] = stderr_block_total_ms;
 	if (AVI_logfile == NULL) {
 		fprintf(stderr,"Failed to open log capture file\n");
 		close_avi_file();
@@ -1715,6 +1742,8 @@ static void help() {
 	fprintf(stderr,"    -fps <n>                               Capture fps\n");
 	fprintf(stderr,"    -watch-format                          Restart capture (and the AVI file) when the input format changes\n");
 	fprintf(stderr,"    -fill-missing-field                    Frames with only one field: interpolate the missing field\n");
+	fprintf(stderr,"    -drop-lone-when-ahead                  Do not write a filled-in lone field when the video is 3 frames ahead\n");
+	fprintf(stderr,"    -debug-log                             Write debug details to the AVI log (lone fields, main loop stalls)\n");
 	fprintf(stderr,"                                           from the one that arrived instead of leaving it black\n");
 	fprintf(stderr,"    -jpeg-yuv                              YUV is JPEG scale (0-255), else broadcast (16-235)\n");
 	fprintf(stderr,"    -swap-fields                           Swap fields, broken capture cards\n");
@@ -1768,6 +1797,12 @@ static int parse_argv(int argc,char **argv) {
 			}
 			else if (!strcmp(a,"watch-format")) {
 				watch_format = true;
+			}
+			else if (!strcmp(a,"drop-lone-when-ahead")) {
+				drop_lone_when_ahead = true;
+			}
+			else if (!strcmp(a,"debug-log")) {
+				debug_log = true;
 			}
 			else if (!strcmp(a,"fill-missing-field")) {
 				fill_missing_field = true;
@@ -2474,11 +2509,11 @@ void close_v4l() {
 
 	if (fill_missing_field_count != 0) {
 		fprintf(stderr,"Lone fields: %lu; paired into %lu frames (%lu reported with opposite parity, %lu with the same parity); %lu filled in\n",
-			fill_missing_field_count,lone_paired_opposite + lone_paired_same,lone_paired_opposite,lone_paired_same,lone_isolated);
+			lone_pairer.lone,lone_pairer.paired_opposite + lone_pairer.paired_same,lone_pairer.paired_opposite,lone_pairer.paired_same,lone_pairer.filled);
 		fill_missing_field_count = 0;
 	}
-	lone_paired_opposite = lone_paired_same = lone_isolated = 0;
-	lone_held = false;	/* a field still held when capture stops is lost with the stream */
+	lone_pairer.forget();	/* a field still held when capture stops is lost with the stream */
+	lone_prev_buf_ts = -1;
 
 	close_avi_file();
 	monitor_stop();
@@ -3920,6 +3955,18 @@ void process_socket_io() {
 	else if (!strcmp(msg,"fill-missing-field-on")) {
 		fill_missing_field = true;
 	}
+	else if (!strcmp(msg,"drop-lone-when-ahead-on")) {
+		drop_lone_when_ahead = true;
+	}
+	else if (!strcmp(msg,"drop-lone-when-ahead-off")) {
+		drop_lone_when_ahead = false;
+	}
+	else if (!strcmp(msg,"debug-log-on")) {
+		debug_log = true;
+	}
+	else if (!strcmp(msg,"debug-log-off")) {
+		debug_log = false;
+	}
 	else if (!strcmp(msg,"fill-missing-field-off")) {
 		fill_missing_field = false;
 	}
@@ -4020,6 +4067,8 @@ int main(int argc,char **argv) {
 
 	strcpy(v4l_devname,"");
 
+	stderr_relay_start();
+
 	if (parse_argv(argc,argv))
 		return 1;
 //	if (sched_self_realtime())
@@ -4094,6 +4143,7 @@ int main(int argc,char **argv) {
 	signal(SIGTERM,sigma);
 
 	double loop_top = -1,loop_audio = -1,loop_end = -1,loop_wake = -1;	/* stall logging (monoNOW) */
+	double aud_mon = -1,aud_avail = -1,aud_read = -1,aud_push = -1;		/* -debug-log: steps of the audio part */
 
 	while (!DIE) {
 		update_now_time();
@@ -4112,12 +4162,34 @@ int main(int argc,char **argv) {
 				fprintf(AVI_logfile,"Main loop stalled %.3f seconds at %.3f (video/other %.3f, audio %.3f, late wakeup %.3f)\n",
 					total,tt,before_audio,audio,late_wake);
 				/* no fflush: a stall is often the disk, and the main thread must not wait on it */
+				if (debug_log && audio >= STALL_LOG_SECONDS) {
+					/* the steps reached in the audio part (a step not reached counts as 0) */
+					const double m = std::max(0.0,aud_mon - loop_audio);
+					const double av = aud_avail >= aud_mon ? aud_avail - aud_mon : 0;
+					const double rd = aud_read >= aud_avail ? aud_read - aud_avail : 0;
+					const double pu = aud_push >= aud_read ? aud_push - aud_read : 0;
+					const double last = std::max({loop_audio,aud_mon,aud_avail,aud_read,aud_push});
+					fprintf(AVI_logfile,"Debug: audio part: monitor state %.3f, ALSA avail %.3f, ALSA read %.3f, metering + monitor %.3f, A/V sync + write + messages %.3f\n",
+						m,av,rd,pu,std::max(0.0,loop_end - last));
+				}
 			}
 			stall_count++;
 			stall_total += total;
 			stall_max = std::max(stall_max,total);
 		}
 		loop_top = loop_audio = loop_end = monoNOW;
+		aud_mon = aud_avail = aud_read = aud_push = -1;
+
+		{
+			static unsigned long seen_blocks = 0;
+			const unsigned long b = stderr_block_count;
+			if (b != seen_blocks) {
+				if (debug_log && AVI_logfile != NULL)
+					fprintf(AVI_logfile,"Debug: terminal output (stderr) blocked %.3f seconds before %.3f (%lu times so far)\n",
+						(double)stderr_block_last_ms / 1000.0,(AVI != NULL) ? std::max(0.0,monoNOW - avi_file_start_monotime) : monoNOW,b);
+				seen_blocks = b;
+			}
+		}
 
 		if (sleep_until < NOW) sleep_until = NOW;
 		else if (sleep_until > (NOW+0.1)) sleep_until = NOW+0.1;
@@ -4208,73 +4280,54 @@ int main(int argc,char **argv) {
 				const double dq_framt = framt;
 				/* frames to put out for this buffer: none (lone field held), one, or two (a held
 				 * field that found no partner, then this frame) */
-				struct { unsigned char *p; double t; } emit[2];
+				lonefield::Out emit[2];
 				int emit_count = 0;
 				bool ignore_frame = false;
 
 				if (scribble_mark_detect(v4l_stride,v4l_height,dq_ptr)) {
 					fprintf(stderr,"Duplicate frame returned by capture card, ignoring\n");
 					ignore_frame = true;
-					emit[emit_count].p = dq_ptr; emit[emit_count].t = dq_framt; emit_count++;
+					emit[0].p = dq_ptr; emit[0].t = dq_framt; emit[0].kind = lonefield::FRAME;
+					emit_count = 1;
 				}
 				else {
-					const bool woven = v4l_interlaced_woven != 0;
-					const bool seq_top_first = v4l_fmt.fmt.pix.field != V4L2_FIELD_SEQ_BT;
-					const unsigned int st = (unsigned int)v4l_stride,ht = (unsigned int)v4l_height;
+					lonefield::Layout lay;
+					lay.stride = (unsigned int)v4l_stride;
+					lay.height = (unsigned int)v4l_height;
+					lay.woven = v4l_interlaced_woven != 0;
+					lay.seq_top_first = v4l_fmt.fmt.pix.field != V4L2_FIELD_SEQ_BT;
+					lay.first_top = !(v4l_fmt.fmt.pix.field == V4L2_FIELD_INTERLACED_BT || v4l_fmt.fmt.pix.field == V4L2_FIELD_SEQ_BT);
 					const bool lone = fill_missing_field && vb != NULL &&
 						(vb->field == V4L2_FIELD_TOP || vb->field == V4L2_FIELD_BOTTOM) &&
 						v4l2_field_is_frame(v4l_fmt.fmt.pix.field) &&
 						(v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY ||
 						 v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB24 || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_GREY) &&
-						(size_t)st * (size_t)ht <= (size_t)vb->length;
+						(size_t)lay.stride * (size_t)lay.height <= (size_t)vb->length;
 					const bool top = lone && vb->field == V4L2_FIELD_TOP;
-					const size_t fsize = (size_t)st * (size_t)ht;
+					const uint32_t seq = vb != NULL ? vb->sequence : 0;
+					const double buf_ts = vb != NULL ? (double)vb->timestamp.tv_sec + ((double)vb->timestamp.tv_usec / 1000000.0) : -1;
 
-					if (lone_held && lone_hold.size() != fsize) lone_held = false;	/* format changed */
-
-					if (lone) avi_lone_fields++;
 					if (lone && fill_missing_field_count++ == 0)
 						fprintf(stderr,"Capture card delivered a frame with only the %s field: pairing lone fields, filling in the other field otherwise\n",
 							top ? "top" : "bottom");
 
-					if (lone && lone_held && vb->sequence == lone_held_seq + 1u) {
-						/* two lone fields in a row: one complete frame, nothing to fill. The earlier
-						 * field takes the format's first field, whatever parity the card reported. */
-						const bool first_top = !(v4l_fmt.fmt.pix.field == V4L2_FIELD_INTERLACED_BT || v4l_fmt.fmt.pix.field == V4L2_FIELD_SEQ_BT);
-						lone_pair_buf.resize(fsize);
-						copy_field_rows(lone_pair_buf.data(),lone_hold.data(),st,ht,lone_held_top,first_top,woven,seq_top_first);
-						copy_field_rows(lone_pair_buf.data(),dq_ptr,st,ht,top,!first_top,woven,seq_top_first);
-						if (lone_held_top != top) { lone_paired_opposite++; avi_lone_opposite++; }
-						else { lone_paired_same++; avi_lone_same++; }
-						lone_held = false;
-						emit[emit_count].p = lone_pair_buf.data(); emit[emit_count].t = lone_held_framt; emit_count++;
-					}
-					else {
-						if (lone_held) {
-							/* the held field found no partner: write it, filled in */
-							fill_lone_field(lone_hold.data(),st,ht,lone_held_top,woven,seq_top_first);
-							lone_held = false;
-							lone_isolated++;
-							avi_lone_isolated++;
-							emit[emit_count].p = lone_hold.data(); emit[emit_count].t = lone_held_framt; emit_count++;
-						}
-						if (lone) {
-							/* hold this one (in a second buffer if the first is about to go out) */
-							static std::vector<unsigned char> lone_hold2;
-							if (emit_count != 0) {
-								lone_hold2.assign(dq_ptr,dq_ptr + fsize);
-								std::swap(lone_hold,lone_hold2);	/* emit[] keeps pointing into lone_hold2's data */
-							}
-							else {
-								lone_hold.assign(dq_ptr,dq_ptr + fsize);
-							}
-							lone_held = true;
-							lone_held_top = top;
-							lone_held_seq = vb->sequence;
-							lone_held_framt = dq_framt;
-						}
-						else {
-							emit[emit_count].p = dq_ptr; emit[emit_count].t = dq_framt; emit_count++;
+					if (lone && debug_log && AVI_logfile != NULL)
+						fprintf(AVI_logfile,"Debug: lone %s field: seq %u at %.3f, %.1f ms after the previous buffer\n",
+							top ? "top" : "bottom",(unsigned int)seq,monoNOW - avi_file_start_monotime,
+							(lone_prev_buf_ts > 0 && buf_ts > 0) ? (buf_ts - lone_prev_buf_ts) * 1000.0 : -1.0);
+					lone_prev_buf_ts = buf_ts;
+
+					emit_count = lone_pairer.feed(dq_ptr,lone,top,seq,dq_framt,lay,emit);
+
+					if (debug_log && AVI_logfile != NULL) {
+						for (int i=0;i < emit_count;i++) {
+							if (emit[i].kind == lonefield::PAIRED_OPPOSITE || emit[i].kind == lonefield::PAIRED_SAME)
+								fprintf(AVI_logfile,"Debug: seq %u + %u woven into one frame (%s parity reported)\n",
+									(unsigned int)emit[i].seq,(unsigned int)emit[i].seq2,
+									emit[i].kind == lonefield::PAIRED_SAME ? "same" : "opposite");
+							else if (emit[i].kind == lonefield::FILLED)
+								fprintf(AVI_logfile,"Debug: seq %u has no partner, %s field filled in\n",
+									(unsigned int)emit[i].seq,emit[i].top ? "bottom" : "top");
 						}
 					}
 				}
@@ -4391,8 +4444,25 @@ int main(int argc,char **argv) {
 					}
 				}
 
+				/* -drop-lone-when-ahead: a filled-in lone field is not written when the video is
+				 * already 3 frames ahead of the clock (writing it would make the code below move the
+				 * start time, and the A/V sync code would then pad the audio) */
+				bool drop_this = false;
+				if (AVI && AVI_video && !ignore_frame && drop_lone_when_ahead && emit[emit_i].kind == lonefield::FILLED && framt >= 0) {
+					double t = (framt * v4l_framerate_n) / v4l_framerate_d;
+					if (t < 0) t = 0;
+					const unsigned long long n = (unsigned long long)floor(t+0.5);
+					if (avi_frame_counter >= (n+3ull)) {
+						drop_this = true;
+						avi_lone_dropped++;
+						if (debug_log && AVI_logfile != NULL)
+							fprintf(AVI_logfile,"Debug: seq %u dropped (filled-in lone field), video %llu frames ahead at %.3f\n",
+								(unsigned int)emit[emit_i].seq,avi_frame_counter - n,monoNOW - avi_file_start_monotime);
+					}
+				}
+
 				if (AVI && !ignore_frame) {
-					if (AVI_video) {
+					if (AVI_video && !drop_this) {
 						AVPacket *pkt;
 						int gotit=0;
 
@@ -4421,6 +4491,9 @@ int main(int argc,char **argv) {
 
 								fprintf(stderr,"avi_frame_counter exceeds source frame time (%llu > %llu) source must be sending a little fast (adj=%.3f)\n",
 										avi_frame_counter,n,adj);
+								if (debug_log && AVI_logfile != NULL)
+									fprintf(AVI_logfile,"Debug: video %llu frames ahead at %.3f (%s), start time moved %.3f seconds\n",
+										avi_frame_counter - n,monoNOW - avi_file_start_monotime,lonefield::kind_name(emit[emit_i].kind),adj);
 
 								avi_file_start_monotime -= adj;
 								avi_file_start_time -= adj;
@@ -4711,9 +4784,11 @@ int main(int argc,char **argv) {
 
 			/* open/close the audio monitor as requested */
 			monitor_update_state();
+			aud_mon = monoNOW_now();
 
 			/* So ALSA, how much is waiting for us? */
 			err = snd_pcm_avail_delay(alsa_pcm, &avail, &delay);
+			aud_avail = monoNOW_now();
 
 			/* ALSA thinks in "frames" not bytes.
 			 * don't read the data until we have 1/10th of a second ready to avoid AVI chunk overhead. */
@@ -4728,6 +4803,7 @@ int main(int argc,char **argv) {
 
 				max = sizeof(fmp4_temp) / sizeof(int16_t) / audio_channels;
 				done = snd_pcm_readi(alsa_pcm, fmp4_temp, max);
+				aud_read = monoNOW_now();
 
 				if (done > 0) {
 					unsigned long b = (unsigned long)done * sizeof(int16_t) * audio_channels;
@@ -4749,6 +4825,7 @@ int main(int argc,char **argv) {
 
 					// listen: copy to the monitor output (never blocks, drops if it cannot keep up)
 					monitor_push((const int16_t*)fmp4_temp,(size_t)done);
+					aud_push = monoNOW_now();
 
 					if (AVI) {
 						if (AVI_audio) {

@@ -2,7 +2,7 @@ SUBDIRS =
 ACLOCAL_AMFLAGS = -I m4
 top = $(shell pwd)
 
-noinst_PROGRAMS = videocap capture_v4l line21_to_eia608 raw_eia608_to_line21 raw_eia608_to_scc scc_eia608_to_raw eia608_decoder_test c4_riff_datamosh_assist c4_riff_datamosh_assist2 avicutter
+noinst_PROGRAMS = videocap capture_v4l lone_field_test line21_to_eia608 raw_eia608_to_line21 raw_eia608_to_scc scc_eia608_to_raw eia608_decoder_test c4_riff_datamosh_assist c4_riff_datamosh_assist2 avicutter
 
 # enable a "make binary-pkg" command, which creates a "bin/<arch>" subdirectory suitable for binary distribution
 binary-pkg:
@@ -44,7 +44,9 @@ avicutter_CXXFLAGS = -std=gnu++0x -D_FILE_OFFSET_BITS=64
 avicutter_LDFLAGS = -lm
 
 # capture sub-process
-capture_v4l_SOURCES = capture_v4l.cpp now.c avi_writer.c avi_reader.c avi_rw_iobuf.c riff.c
+capture_v4l_SOURCES = capture_v4l.cpp lone_fields.h now.c avi_writer.c avi_reader.c avi_rw_iobuf.c riff.c
+
+lone_field_test_SOURCES = lone_field_test.cpp lone_fields.h
 capture_v4l_CFLAGS = $(GTK_CFLAGS) -D_FILE_OFFSET_BITS=64
 capture_v4l_CXXFLAGS = $(GTK_CFLAGS) -D_FILE_OFFSET_BITS=64
 capture_v4l_LDFLAGS = $(GTK_LIBS) -lrt -lavcodec -lavutil -lasound -pthread

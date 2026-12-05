@@ -175,7 +175,7 @@ public:
 	void stop_recording();
 	void socket_command(const char *msg);
 	void update_monitor();
-	void update_fill_missing_field();
+	void update_fill_missing_field();	/* also sends the lone-field drop and debug log settings */
 	void increase_speed();
 	void decrease_speed();
 	bool start_process();
@@ -238,6 +238,8 @@ public:
 	bool				swap_fields;
 	bool				watch_format;	/* restart capture on input format changes */
 	bool				fill_missing_field;	/* interpolate the missing field of one-field frames */
+	bool				drop_lone_when_ahead;	/* skip a filled-in lone field when the video is 3 frames ahead */
+	bool				debug_log;		/* capture_v4l writes debug details to the AVI log */
 	int				force_interlace = -2;
 	bool				jpeg_yuv;
 	bool				async_io;
@@ -341,6 +343,8 @@ GtkWidget*          		input_dialog_async_io = NULL;
 GtkWidget*			input_dialog_swap_fields = NULL;
 GtkWidget*			input_dialog_watch_format = NULL;
 GtkWidget*			input_dialog_fill_field = NULL;
+GtkWidget*			input_dialog_drop_lone = NULL;
+GtkWidget*			input_dialog_debug_log = NULL;
 GtkWidget*			input_dialog_jpeg_yuv = NULL;
 GtkWidget*			input_dialog_brightness = NULL;
 GtkWidget*			input_dialog_contrast = NULL;
@@ -637,6 +641,10 @@ void load_config_section_input(const char *name,const char *value) {
 		iobj->watch_format = atoi(value) > 0;
 	else if (!strcmp(name,"fill missing field"))
 		iobj->fill_missing_field = atoi(value) > 0;
+	else if (!strcmp(name,"drop lone field when ahead"))
+		iobj->drop_lone_when_ahead = atoi(value) > 0;
+	else if (!strcmp(name,"debug log"))
+		iobj->debug_log = atoi(value) > 0;
 	else if (!strcmp(name,"force interlace"))
 		iobj->force_interlace = atoi(value);
 	else if (!strcmp(name,"jpeg yuv"))
@@ -868,6 +876,8 @@ void save_configuration() {
 			fprintf(fp,"swap fields = %d\n",iobj->swap_fields);
 			fprintf(fp,"watch format changes = %d\n",iobj->watch_format);
 			fprintf(fp,"fill missing field = %d\n",iobj->fill_missing_field);
+			fprintf(fp,"drop lone field when ahead = %d\n",iobj->drop_lone_when_ahead);
+			fprintf(fp,"debug log = %d\n",iobj->debug_log);
 			fprintf(fp,"jpeg yuv = %d\n",iobj->jpeg_yuv);
 			fprintf(fp,"async io = %d\n",iobj->async_io);
 			fprintf(fp,"zebra = %d\n",iobj->zebra);
@@ -3160,6 +3170,12 @@ bool InputManager::start_process_video4linux() {
 	if (fill_missing_field)
 		argv[argc++] = "--fill-missing-field";
 
+	if (drop_lone_when_ahead)
+		argv[argc++] = "--drop-lone-when-ahead";
+
+	if (debug_log)
+		argv[argc++] = "--debug-log";
+
 	if (jpeg_yuv)
 		argv[argc++] = "--jpeg-yuv";
 
@@ -3480,6 +3496,8 @@ InputManager::InputManager(int input_index) {
 	swap_fields = false;
 	watch_format = true;
 	fill_missing_field = true;
+	drop_lone_when_ahead = true;
+	debug_log = false;
 	jpeg_yuv = false;
 	crop_defrect = false;
 	crop_bounds = false;
@@ -3546,6 +3564,8 @@ void InputManager::update_fill_missing_field() {
 	if (socket_fd < 0) return; /* not connected yet: the command line carries the state */
 
 	socket_command(fill_missing_field ? "fill-missing-field-on" : "fill-missing-field-off");
+	socket_command(drop_lone_when_ahead ? "drop-lone-when-ahead-on" : "drop-lone-when-ahead-off");
+	socket_command(debug_log ? "debug-log-on" : "debug-log-off");
 }
 
 void InputManager::onActivate(bool on) {
@@ -4338,6 +4358,8 @@ static void update_input_dialog_from_vars() {
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_swap_fields), CurrentInputObj()->swap_fields);
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_watch_format), CurrentInputObj()->watch_format);
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_fill_field), CurrentInputObj()->fill_missing_field);
+	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_drop_lone), CurrentInputObj()->drop_lone_when_ahead);
+	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_debug_log), CurrentInputObj()->debug_log);
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_jpeg_yuv), CurrentInputObj()->jpeg_yuv);
 
 	/* video index select */
@@ -4549,10 +4571,16 @@ static bool update_vars_from_input_dialog() {
 	if (tmp != CurrentInputObj()->watch_format) do_reopen = true;
 	CurrentInputObj()->watch_format = tmp;
 
-	tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_fill_field)) > 0;
-	if (tmp != CurrentInputObj()->fill_missing_field) {
-		CurrentInputObj()->fill_missing_field = tmp;
-		CurrentInputObj()->update_fill_missing_field();
+	{
+		bool changed = false;
+
+		tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_fill_field)) > 0;
+		if (tmp != CurrentInputObj()->fill_missing_field) { CurrentInputObj()->fill_missing_field = tmp; changed = true; }
+		tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_drop_lone)) > 0;
+		if (tmp != CurrentInputObj()->drop_lone_when_ahead) { CurrentInputObj()->drop_lone_when_ahead = tmp; changed = true; }
+		tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_debug_log)) > 0;
+		if (tmp != CurrentInputObj()->debug_log) { CurrentInputObj()->debug_log = tmp; changed = true; }
+		if (changed) CurrentInputObj()->update_fill_missing_field();	/* live, no restart */
 	}
 
 	tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_jpeg_yuv)) > 0;
@@ -5429,6 +5457,20 @@ void create_input_dialog() {
 
 	input_dialog_fill_field = gtk_check_button_new_with_label ("Fill in a missing field from the other field (no black flash when the card delivers one field)");
 	gtk_container_add (GTK_CONTAINER(hbox), input_dialog_fill_field);
+
+	gtk_container_add (GTK_CONTAINER(vbox), hbox);
+
+	hbox = gtk_hbox_new (FALSE, 0);
+
+	input_dialog_drop_lone = gtk_check_button_new_with_label ("Drop a filled-in lone field when the video is already 3 frames ahead (keeps A/V sync without audio padding)");
+	gtk_container_add (GTK_CONTAINER(hbox), input_dialog_drop_lone);
+
+	gtk_container_add (GTK_CONTAINER(vbox), hbox);
+
+	hbox = gtk_hbox_new (FALSE, 0);
+
+	input_dialog_debug_log = gtk_check_button_new_with_label ("Write debug information to the capture log (every lone field, main loop stalls)");
+	gtk_container_add (GTK_CONTAINER(hbox), input_dialog_debug_log);
 
 	gtk_container_add (GTK_CONTAINER(vbox), hbox);
 
