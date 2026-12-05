@@ -197,6 +197,25 @@ static bool			watch_format = false;
  * field interpolated from the field that arrived, so the picture does not flash black */
 static bool			fill_missing_field = false;
 static unsigned long		fill_missing_field_count = 0;	/* since the device was opened */
+/* Lone fields are paired: a lone field is held back, and if the very next buffer is also a
+ * lone field the two are woven into one frame. A lone field is half a frame period, so writing
+ * each as a frame of its own made the video run ahead of the clock, and the A/V sync code then
+ * padded the audio. On an unstable source the card can misread the field parity: the driver
+ * then sees two fields of the same parity in a row and returns both as lone fields, 1/60 s
+ * apart. So the reported parity is ignored when pairing, and the fields are woven in arrival
+ * order (the earlier one becomes the temporally first field of the format's field order).
+ * Nothing is dropped: a held field that finds no partner is written (filled in) before the
+ * next frame. */
+static std::vector<unsigned char>	lone_hold;		/* the held lone field's frame buffer */
+static std::vector<unsigned char>	lone_pair_buf;		/* frame woven from two lone fields */
+static bool			lone_held = false;
+static bool			lone_held_top = false;
+static uint32_t			lone_held_seq = 0;
+static double			lone_held_framt = -1;
+static unsigned long		lone_paired_opposite = 0;	/* pairs of lone fields reported with opposite parity */
+static unsigned long		lone_paired_same = 0;		/* pairs of lone fields reported with the same parity */
+static unsigned long		lone_isolated = 0;		/* lone fields without a partner, filled in */
+static unsigned long		avi_lone_fields = 0,avi_lone_opposite = 0,avi_lone_same = 0,avi_lone_isolated = 0; /* the same, current AVI file */
 static bool			watch_format_events = false;	/* driver sends V4L2_EVENT_SOURCE_CHANGE */
 static double			watch_format_next_check = 0;
 static struct v4l2_pix_format	watch_format_pix;		/* format capture was started with */
@@ -400,6 +419,21 @@ static void fill_lone_field(unsigned char *buf,unsigned int stride,unsigned int 
 				else memcpy(d,a,stride);
 			}
 		}
+	}
+}
+
+/* copy the rows of one field from src (where it sits as the top or bottom field) to dst
+ * (as the top or bottom field), same layout as fill_lone_field */
+static void copy_field_rows(unsigned char *dst,const unsigned char *src,unsigned int stride,unsigned int height,bool src_top,bool dst_top,bool woven,bool seq_top_first) {
+	if (woven) {
+		for (unsigned int ys=src_top?0:1,yd=dst_top?0:1;ys < height && yd < height;ys += 2,yd += 2)
+			memcpy(dst + ((size_t)yd * stride),src + ((size_t)ys * stride),stride);
+	}
+	else {
+		const unsigned int fh = height / 2;
+		const size_t so = (src_top == seq_top_first) ? 0 : (size_t)fh * stride;
+		const size_t dof = (dst_top == seq_top_first) ? 0 : (size_t)fh * stride;
+		memcpy(dst + dof,src + so,(size_t)fh * stride);
 	}
 }
 
@@ -635,6 +669,9 @@ static void close_avi_file() {
 			if (stall_count != 0)
 				fprintf(AVI_logfile,"Main loop stalls: %lu, %.3f seconds in total, longest %.3f seconds\n",
 					stall_count,stall_total,stall_max);
+			if (avi_lone_fields != 0)
+				fprintf(AVI_logfile,"Lone fields: %lu; paired into %lu frames (%lu reported with opposite parity, %lu with the same parity); %lu filled in\n",
+					avi_lone_fields,avi_lone_opposite + avi_lone_same,avi_lone_opposite,avi_lone_same,avi_lone_isolated);
 			fprintf(AVI_logfile,"Capture stopped %s",ctime(&n)); /* ctime() ends with newline */
 		}
 
@@ -1223,6 +1260,7 @@ static void open_avi_file() {
 	AVI_logfile = fopen(logname.c_str(),"wb");
 	stall_count = 0;
 	stall_total = stall_max = 0;
+	avi_lone_fields = avi_lone_opposite = avi_lone_same = avi_lone_isolated = 0;
 	if (AVI_logfile == NULL) {
 		fprintf(stderr,"Failed to open log capture file\n");
 		close_avi_file();
@@ -2435,9 +2473,12 @@ void close_v4l() {
 	int i,x;
 
 	if (fill_missing_field_count != 0) {
-		fprintf(stderr,"Filled in the missing field of %lu frames\n",fill_missing_field_count);
+		fprintf(stderr,"Lone fields: %lu; paired into %lu frames (%lu reported with opposite parity, %lu with the same parity); %lu filled in\n",
+			fill_missing_field_count,lone_paired_opposite + lone_paired_same,lone_paired_opposite,lone_paired_same,lone_isolated);
 		fill_missing_field_count = 0;
 	}
+	lone_paired_opposite = lone_paired_same = lone_isolated = 0;
+	lone_held = false;	/* a field still held when capture stops is lost with the stream */
 
 	close_avi_file();
 	monitor_stop();
@@ -4163,25 +4204,84 @@ int main(int argc,char **argv) {
 			}
 
 			if (ptr != NULL) {
+				unsigned char *const dq_ptr = ptr;	/* the driver's buffer, requeued below */
+				const double dq_framt = framt;
+				/* frames to put out for this buffer: none (lone field held), one, or two (a held
+				 * field that found no partner, then this frame) */
+				struct { unsigned char *p; double t; } emit[2];
+				int emit_count = 0;
 				bool ignore_frame = false;
 
-				if (scribble_mark_detect(v4l_stride,v4l_height,ptr)) {
+				if (scribble_mark_detect(v4l_stride,v4l_height,dq_ptr)) {
 					fprintf(stderr,"Duplicate frame returned by capture card, ignoring\n");
 					ignore_frame = true;
+					emit[emit_count].p = dq_ptr; emit[emit_count].t = dq_framt; emit_count++;
 				}
-				else if (fill_missing_field && vb != NULL &&
-					(vb->field == V4L2_FIELD_TOP || vb->field == V4L2_FIELD_BOTTOM) &&
-					v4l2_field_is_frame(v4l_fmt.fmt.pix.field) &&
-					(v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY ||
-					 v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB24 || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_GREY) &&
-					(size_t)v4l_stride * (size_t)v4l_height <= (size_t)vb->length) {
-					if (fill_missing_field_count++ == 0)
-						fprintf(stderr,"Capture card delivered a frame with only the %s field: filling in the other field\n",
-							vb->field == V4L2_FIELD_TOP ? "top" : "bottom");
-					fill_lone_field(ptr,(unsigned int)v4l_stride,(unsigned int)v4l_height,
-						vb->field == V4L2_FIELD_TOP,v4l_interlaced_woven != 0,
-						v4l_fmt.fmt.pix.field != V4L2_FIELD_SEQ_BT);
+				else {
+					const bool woven = v4l_interlaced_woven != 0;
+					const bool seq_top_first = v4l_fmt.fmt.pix.field != V4L2_FIELD_SEQ_BT;
+					const unsigned int st = (unsigned int)v4l_stride,ht = (unsigned int)v4l_height;
+					const bool lone = fill_missing_field && vb != NULL &&
+						(vb->field == V4L2_FIELD_TOP || vb->field == V4L2_FIELD_BOTTOM) &&
+						v4l2_field_is_frame(v4l_fmt.fmt.pix.field) &&
+						(v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY ||
+						 v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB24 || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_GREY) &&
+						(size_t)st * (size_t)ht <= (size_t)vb->length;
+					const bool top = lone && vb->field == V4L2_FIELD_TOP;
+					const size_t fsize = (size_t)st * (size_t)ht;
+
+					if (lone_held && lone_hold.size() != fsize) lone_held = false;	/* format changed */
+
+					if (lone) avi_lone_fields++;
+					if (lone && fill_missing_field_count++ == 0)
+						fprintf(stderr,"Capture card delivered a frame with only the %s field: pairing lone fields, filling in the other field otherwise\n",
+							top ? "top" : "bottom");
+
+					if (lone && lone_held && vb->sequence == lone_held_seq + 1u) {
+						/* two lone fields in a row: one complete frame, nothing to fill. The earlier
+						 * field takes the format's first field, whatever parity the card reported. */
+						const bool first_top = !(v4l_fmt.fmt.pix.field == V4L2_FIELD_INTERLACED_BT || v4l_fmt.fmt.pix.field == V4L2_FIELD_SEQ_BT);
+						lone_pair_buf.resize(fsize);
+						copy_field_rows(lone_pair_buf.data(),lone_hold.data(),st,ht,lone_held_top,first_top,woven,seq_top_first);
+						copy_field_rows(lone_pair_buf.data(),dq_ptr,st,ht,top,!first_top,woven,seq_top_first);
+						if (lone_held_top != top) { lone_paired_opposite++; avi_lone_opposite++; }
+						else { lone_paired_same++; avi_lone_same++; }
+						lone_held = false;
+						emit[emit_count].p = lone_pair_buf.data(); emit[emit_count].t = lone_held_framt; emit_count++;
+					}
+					else {
+						if (lone_held) {
+							/* the held field found no partner: write it, filled in */
+							fill_lone_field(lone_hold.data(),st,ht,lone_held_top,woven,seq_top_first);
+							lone_held = false;
+							lone_isolated++;
+							avi_lone_isolated++;
+							emit[emit_count].p = lone_hold.data(); emit[emit_count].t = lone_held_framt; emit_count++;
+						}
+						if (lone) {
+							/* hold this one (in a second buffer if the first is about to go out) */
+							static std::vector<unsigned char> lone_hold2;
+							if (emit_count != 0) {
+								lone_hold2.assign(dq_ptr,dq_ptr + fsize);
+								std::swap(lone_hold,lone_hold2);	/* emit[] keeps pointing into lone_hold2's data */
+							}
+							else {
+								lone_hold.assign(dq_ptr,dq_ptr + fsize);
+							}
+							lone_held = true;
+							lone_held_top = top;
+							lone_held_seq = vb->sequence;
+							lone_held_framt = dq_framt;
+						}
+						else {
+							emit[emit_count].p = dq_ptr; emit[emit_count].t = dq_framt; emit_count++;
+						}
+					}
 				}
+
+				for (int emit_i=0;emit_i < emit_count;emit_i++) {
+				unsigned char *ptr = emit[emit_i].p;
+				double framt = emit[emit_i].t;
 
 				AVFrame *av_frame = av_frame_alloc();
 
@@ -4433,10 +4533,14 @@ int main(int argc,char **argv) {
 					async_avi_queue_unlock();
 				}
 
+				av_frame_unref(av_frame);
+				av_frame_free(&av_frame);
+				} /* emit loop */
+
 				/* I'm seeing problems with capture cards returning frames where nothing changed.
 				 * To detect that, scribble on the frame before queueing the buffer and see if
 				 * the marks come back unchanged. */
-				scribble_mark_frame(v4l_stride,v4l_height,ptr);
+				scribble_mark_frame(v4l_stride,v4l_height,dq_ptr);
 
 				vb->timestamp.tv_sec = 0;
 				vb->timestamp.tv_usec = 0;
@@ -4444,9 +4548,6 @@ int main(int argc,char **argv) {
 					if (++v4l_bufptr >= v4l_buffers)
 						v4l_bufptr = 0;
 				}
-
-				av_frame_unref(av_frame);
-				av_frame_free(&av_frame);
 			}
 		}
 
