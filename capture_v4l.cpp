@@ -192,6 +192,11 @@ static struct v4l2_format	v4l_vbi_capfmt;
 static bool                 jpeg_yuv = false;
 /* -watch-format: restart capture (and the AVI file) when the input format changes */
 static bool			watch_format = false;
+/* -fill-missing-field: a frame with only one field (the driver marks it V4L2_FIELD_TOP or
+ * _BOTTOM in an interlaced format, the other field's lines are black) gets the missing
+ * field interpolated from the field that arrived, so the picture does not flash black */
+static bool			fill_missing_field = false;
+static unsigned long		fill_missing_field_count = 0;	/* since the device was opened */
 static bool			watch_format_events = false;	/* driver sends V4L2_EVENT_SOURCE_CHANGE */
 static double			watch_format_next_check = 0;
 static struct v4l2_pix_format	watch_format_pix;		/* format capture was started with */
@@ -337,6 +342,54 @@ static void v4l_set_field_order(const unsigned int field) {
 	else if (field == V4L2_FIELD_SEQ_BT)
 		{ v4l_interlaced = 1; v4l_interlaced_woven = 0; }
 	/* NONE, TOP, BOTTOM, ALTERNATE (single-field images): progressive */
+}
+
+/* Fill the missing field of a lone-field frame from the field that arrived. Every
+ * uncompressed format captured here (YUYV, UYVY, RGB24, GREY) is packed 8-bit, so a byte
+ * of a row lines up with the same component in the rows above and below and the
+ * average is taken byte by byte. have_top: the top field arrived (else the bottom).
+ * woven: rows alternate top/bottom; otherwise one field fills the upper half and the other
+ * the lower half (seq_top_first: the top field is the upper half, V4L2_FIELD_SEQ_TB). */
+static inline void avg_row(unsigned char *d,const unsigned char *a,const unsigned char *b,unsigned int n) {
+	for (unsigned int i=0;i < n;i++) d[i] = (unsigned char)(((unsigned int)a[i] + (unsigned int)b[i] + 1u) >> 1u);
+}
+
+static void fill_lone_field(unsigned char *buf,unsigned int stride,unsigned int height,bool have_top,bool woven,bool seq_top_first) {
+	if (height < 2) return;
+	if (woven) {
+		/* missing rows: odd if the top field arrived, even if the bottom one did */
+		for (unsigned int y=have_top?1:0;y < height;y += 2) {
+			unsigned char *d = buf + ((size_t)y * stride);
+			if (y == 0)
+				memcpy(d,d + stride,stride);
+			else if (y + 1 >= height)
+				memcpy(d,d - stride,stride);
+			else
+				avg_row(d,d - stride,d + stride,stride);
+		}
+	}
+	else {
+		/* one field after the other, fh rows each. Bottom line i sits between top
+		 * lines i and i+1, top line i between bottom lines i-1 and i. */
+		const unsigned int fh = height / 2;
+		unsigned char *first = buf,*second = buf + ((size_t)fh * stride);
+		unsigned char *top = seq_top_first ? first : second,*bot = seq_top_first ? second : first;
+		if (fh == 0) return;
+		for (unsigned int i=0;i < fh;i++) {
+			if (have_top) {
+				unsigned char *d = bot + ((size_t)i * stride);
+				const unsigned char *a = top + ((size_t)i * stride);
+				if (i + 1 < fh) avg_row(d,a,a + stride,stride);
+				else memcpy(d,a,stride);
+			}
+			else {
+				unsigned char *d = top + ((size_t)i * stride);
+				const unsigned char *a = bot + ((size_t)i * stride);
+				if (i > 0) avg_row(d,a - stride,a,stride);
+				else memcpy(d,a,stride);
+			}
+		}
+	}
 }
 
 static struct v4l2_capability	v4l_caps;
@@ -1607,6 +1660,8 @@ static void help() {
 	fprintf(stderr,"    -no-vbi-sysfs                          Don't use sysfs to find vbi device\n");
 	fprintf(stderr,"    -fps <n>                               Capture fps\n");
 	fprintf(stderr,"    -watch-format                          Restart capture (and the AVI file) when the input format changes\n");
+	fprintf(stderr,"    -fill-missing-field                    Frames with only one field: interpolate the missing field\n");
+	fprintf(stderr,"                                           from the one that arrived instead of leaving it black\n");
 	fprintf(stderr,"    -jpeg-yuv                              YUV is JPEG scale (0-255), else broadcast (16-235)\n");
 	fprintf(stderr,"    -swap-fields                           Swap fields, broken capture cards\n");
 	fprintf(stderr,"    -fil <top|bottom|p>                    Force field order in case the capture card fails to report it properly\n");
@@ -1659,6 +1714,9 @@ static int parse_argv(int argc,char **argv) {
 			}
 			else if (!strcmp(a,"watch-format")) {
 				watch_format = true;
+			}
+			else if (!strcmp(a,"fill-missing-field")) {
+				fill_missing_field = true;
 			}
 			else if (!strcmp(a,"no-vbi-sysfs")) {
 				v4l_vbi_via_sysfs = false;
@@ -2359,6 +2417,11 @@ static void announce_avi(const char *head) {
 
 void close_v4l() {
 	int i,x;
+
+	if (fill_missing_field_count != 0) {
+		fprintf(stderr,"Filled in the missing field of %lu frames\n",fill_missing_field_count);
+		fill_missing_field_count = 0;
+	}
 
 	close_avi_file();
 	monitor_stop();
@@ -3797,6 +3860,12 @@ void process_socket_io() {
 			alsa_play_retry = 0;
 		}
 	}
+	else if (!strcmp(msg,"fill-missing-field-on")) {
+		fill_missing_field = true;
+	}
+	else if (!strcmp(msg,"fill-missing-field-off")) {
+		fill_missing_field = false;
+	}
 	else if (!strcmp(msg,"capture-on")) {
 		auto_v4l_v4l = true;
 	}
@@ -4059,6 +4128,19 @@ int main(int argc,char **argv) {
 				if (scribble_mark_detect(v4l_stride,v4l_height,ptr)) {
 					fprintf(stderr,"Duplicate frame returned by capture card, ignoring\n");
 					ignore_frame = true;
+				}
+				else if (fill_missing_field && vb != NULL &&
+					(vb->field == V4L2_FIELD_TOP || vb->field == V4L2_FIELD_BOTTOM) &&
+					v4l2_field_is_frame(v4l_fmt.fmt.pix.field) &&
+					(v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_YUYV || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_UYVY ||
+					 v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_RGB24 || v4l_fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_GREY) &&
+					(size_t)v4l_stride * (size_t)v4l_height <= (size_t)vb->length) {
+					if (fill_missing_field_count++ == 0)
+						fprintf(stderr,"Capture card delivered a frame with only the %s field: filling in the other field\n",
+							vb->field == V4L2_FIELD_TOP ? "top" : "bottom");
+					fill_lone_field(ptr,(unsigned int)v4l_stride,(unsigned int)v4l_height,
+						vb->field == V4L2_FIELD_TOP,v4l_interlaced_woven != 0,
+						v4l_fmt.fmt.pix.field != V4L2_FIELD_SEQ_BT);
 				}
 
 				AVFrame *av_frame = av_frame_alloc();

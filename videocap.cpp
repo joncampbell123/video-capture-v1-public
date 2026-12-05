@@ -173,6 +173,7 @@ public:
 	void stop_recording();
 	void socket_command(const char *msg);
 	void update_monitor();
+	void update_fill_missing_field();
 	void increase_speed();
 	void decrease_speed();
 	bool start_process();
@@ -234,6 +235,7 @@ public:
 	bool				crop_defrect;
 	bool				swap_fields;
 	bool				watch_format;	/* restart capture on input format changes */
+	bool				fill_missing_field;	/* interpolate the missing field of one-field frames */
 	int				force_interlace = -2;
 	bool				jpeg_yuv;
 	bool				async_io;
@@ -336,6 +338,7 @@ GtkWidget*			input_dialog_bounds_crop = NULL;
 GtkWidget*          		input_dialog_async_io = NULL;
 GtkWidget*			input_dialog_swap_fields = NULL;
 GtkWidget*			input_dialog_watch_format = NULL;
+GtkWidget*			input_dialog_fill_field = NULL;
 GtkWidget*			input_dialog_jpeg_yuv = NULL;
 GtkWidget*			input_dialog_brightness = NULL;
 GtkWidget*			input_dialog_contrast = NULL;
@@ -630,6 +633,8 @@ void load_config_section_input(const char *name,const char *value) {
 		iobj->swap_fields = atoi(value) > 0;
 	else if (!strcmp(name,"watch format changes"))
 		iobj->watch_format = atoi(value) > 0;
+	else if (!strcmp(name,"fill missing field"))
+		iobj->fill_missing_field = atoi(value) > 0;
 	else if (!strcmp(name,"force interlace"))
 		iobj->force_interlace = atoi(value);
 	else if (!strcmp(name,"jpeg yuv"))
@@ -860,6 +865,7 @@ void save_configuration() {
 			fprintf(fp,"force interlace = %d\n",iobj->force_interlace);
 			fprintf(fp,"swap fields = %d\n",iobj->swap_fields);
 			fprintf(fp,"watch format changes = %d\n",iobj->watch_format);
+			fprintf(fp,"fill missing field = %d\n",iobj->fill_missing_field);
 			fprintf(fp,"jpeg yuv = %d\n",iobj->jpeg_yuv);
 			fprintf(fp,"async io = %d\n",iobj->async_io);
 			fprintf(fp,"zebra = %d\n",iobj->zebra);
@@ -3149,6 +3155,9 @@ bool InputManager::start_process_video4linux() {
 	if (watch_format)
 		argv[argc++] = "--watch-format";
 
+	if (fill_missing_field)
+		argv[argc++] = "--fill-missing-field";
+
 	if (jpeg_yuv)
 		argv[argc++] = "--jpeg-yuv";
 
@@ -3227,6 +3236,7 @@ void InputManager::idle() {
 					if (socket_fd >= 0) {
 						fprintf(stderr,"Connected to capture program\n");
 						update_monitor(); /* in case Listen was toggled while it started */
+						update_fill_missing_field(); /* or this setting changed */
 					}
 				}
 			}
@@ -3467,6 +3477,7 @@ InputManager::InputManager(int input_index) {
 	capture_fps = 0;
 	swap_fields = false;
 	watch_format = true;
+	fill_missing_field = true;
 	jpeg_yuv = false;
 	crop_defrect = false;
 	crop_bounds = false;
@@ -3526,6 +3537,13 @@ void InputManager::update_monitor() {
 	snprintf(tmp,sizeof(tmp),"monitor-device %s",cfg_audio_monitor_device.c_str());
 	socket_command(tmp);
 	socket_command((cfg_audio_monitor && index == CurrentInput) ? "monitor-on" : "monitor-off");
+}
+
+/* takes effect in the running capture process, no restart (and no new AVI file) */
+void InputManager::update_fill_missing_field() {
+	if (socket_fd < 0) return; /* not connected yet: the command line carries the state */
+
+	socket_command(fill_missing_field ? "fill-missing-field-on" : "fill-missing-field-off");
 }
 
 void InputManager::onActivate(bool on) {
@@ -4317,6 +4335,7 @@ static void update_input_dialog_from_vars() {
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_async_io), CurrentInputObj()->async_io);
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_swap_fields), CurrentInputObj()->swap_fields);
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_watch_format), CurrentInputObj()->watch_format);
+	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_fill_field), CurrentInputObj()->fill_missing_field);
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON(input_dialog_jpeg_yuv), CurrentInputObj()->jpeg_yuv);
 
 	/* video index select */
@@ -4527,6 +4546,12 @@ static bool update_vars_from_input_dialog() {
 	tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_watch_format)) > 0;
 	if (tmp != CurrentInputObj()->watch_format) do_reopen = true;
 	CurrentInputObj()->watch_format = tmp;
+
+	tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_fill_field)) > 0;
+	if (tmp != CurrentInputObj()->fill_missing_field) {
+		CurrentInputObj()->fill_missing_field = tmp;
+		CurrentInputObj()->update_fill_missing_field();
+	}
 
 	tmp = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON(input_dialog_jpeg_yuv)) > 0;
 	if (tmp != CurrentInputObj()->jpeg_yuv) do_reopen = true;
@@ -5395,6 +5420,13 @@ void create_input_dialog() {
 
 	input_dialog_watch_format = gtk_check_button_new_with_label ("Restart capture when the input format changes (new AVI file)");
 	gtk_container_add (GTK_CONTAINER(hbox), input_dialog_watch_format);
+
+	gtk_container_add (GTK_CONTAINER(vbox), hbox);
+
+	hbox = gtk_hbox_new (FALSE, 0);
+
+	input_dialog_fill_field = gtk_check_button_new_with_label ("Fill in a missing field from the other field (no black flash when the card delivers one field)");
+	gtk_container_add (GTK_CONTAINER(hbox), input_dialog_fill_field);
 
 	gtk_container_add (GTK_CONTAINER(vbox), hbox);
 
