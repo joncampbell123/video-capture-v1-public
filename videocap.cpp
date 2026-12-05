@@ -22,6 +22,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <dirent.h>
+#include <signal.h>
 
 #include <alsa/asoundlib.h>
 #include <alsa/control.h>
@@ -7295,13 +7297,63 @@ static void free_application_icon() {
 	}
 }
 
+/* Stop capture_v4l processes left behind by an earlier videocap that ran in this directory
+ * (it crashed or was killed). Only those whose working directory is ours: another videocap
+ * running in another directory keeps its own capture processes. Waits for them to exit
+ * like "killall -w", up to 5 seconds, then kills what is left. */
+static void stop_stale_capture_processes() {
+	char cwd[PATH_MAX],path[64],buf[PATH_MAX];
+	std::vector<pid_t> pids;
+	struct dirent *de;
+	DIR *d;
+
+	if (getcwd(cwd,sizeof(cwd)) == NULL) return;
+	if ((d = opendir("/proc")) == NULL) return;
+	while ((de = readdir(d)) != NULL) {
+		char *e;
+		long pid = strtol(de->d_name,&e,10);
+		if (*e != 0 || pid <= 0 || pid == (long)getpid()) continue;
+
+		snprintf(path,sizeof(path),"/proc/%ld/comm",pid);
+		FILE *fp = fopen(path,"r");
+		if (fp == NULL) continue;
+		bool match = fgets(buf,sizeof(buf),fp) != NULL && !strcmp(buf,"capture_v4l\n");
+		fclose(fp);
+		if (!match) continue;
+
+		snprintf(path,sizeof(path),"/proc/%ld/cwd",pid);
+		ssize_t l = readlink(path,buf,sizeof(buf) - 1);
+		if (l <= 0) continue;
+		buf[l] = 0;
+		if (strcmp(buf,cwd)) continue;
+
+		fprintf(stderr,"Stopping capture_v4l (pid %ld) left over from an earlier run in %s\n",pid,cwd);
+		if (kill((pid_t)pid,SIGTERM) == 0) pids.push_back((pid_t)pid);
+	}
+	closedir(d);
+
+	for (int wait_ms=0;!pids.empty() && wait_ms < 5000;wait_ms += 50) {
+		usleep(50000);
+		for (size_t i=0;i < pids.size();) {
+			if (kill(pids[i],0) != 0 && errno == ESRCH) pids.erase(pids.begin() + i);
+			else i++;
+		}
+	}
+	for (size_t i=0;i < pids.size();i++) {
+		fprintf(stderr,"capture_v4l (pid %ld) did not exit, killing it\n",(long)pids[i]);
+		kill(pids[i],SIGKILL);
+	}
+}
+
 int main(int argc,char **argv) {
 	gtk_init(&argc,&argv);
 	if (!XInitThreads())
 		fprintf(stderr,"Warning, cannot init X threads\n");
 
-	/* BUGFIX: IN case the program crashes, shut down capture_v4l instances */
-	system("killall -w capture_v4l 2>/dev/null");
+	/* BUGFIX: IN case the program crashes, shut down capture_v4l instances
+	 * (only those of this directory: "killall capture_v4l" stopped the capture of
+	 * a videocap running in another directory) */
+	stop_stale_capture_processes();
 
 	if (init_inputs()) {
 		g_error("Unable to initialize inputs");
