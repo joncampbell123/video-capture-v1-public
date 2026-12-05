@@ -219,7 +219,8 @@ static inline double monoNOW_now() { return (double)monotonic_clock_us() / 10000
  * screen(1) window. A terminal that stops reading (screen waiting on a slow or stuck attached
  * display, a terminal on a dropped ssh connection, scroll lock) blocks every write once its
  * small buffer is full, and capture_v4l used to stop with it: the capture loop held up for
- * up to seconds, the ALSA buffer overran, audio padded. Now fd 2 is a large non-blocking pipe
+ * up to seconds, the ALSA buffer overran, audio padded. (stderr redirected to a file on the
+ * capture disk does the same: ext4 journal waits.) Now fd 2 is a large non-blocking pipe
  * and a thread copies it to the real stderr; when the terminal blocks only that thread
  * waits. If the pipe ever fills, messages are lost rather than the capture held up. */
 static int			stderr_real_fd = -1;
@@ -257,6 +258,72 @@ static void *stderr_relay_proc(void *) {
 	return NULL;
 }
 
+/* AVI log relay. The main thread wrote the .avi.log itself, and each write updates the
+ * file's times, which on ext4 can wait a second or more for the journal while the AVI files
+ * are written (seen as main loop stalls, then ALSA overruns and audio padding). Now the log
+ * FILE is a non-blocking pipe and a detached thread per log writes it to the file; when
+ * fclose()d the thread drains the pipe, closes the file and ends. If the pipe ever fills,
+ * lines are lost rather than the capture held up. */
+static std::atomic<int>		log_relay_threads(0);
+
+struct log_relay_args { int pipe_r; int file_fd; };
+
+static void *log_relay_proc(void *arg) {
+	log_relay_args *a = (log_relay_args*)arg;
+	static thread_local char buf[65536];
+	for (;;) {
+		ssize_t n = read(a->pipe_r,buf,sizeof(buf));
+		if (n == 0) break;
+		if (n < 0) { if (errno == EINTR) continue; break; }
+		for (ssize_t o=0;o < n;) {
+			ssize_t w = write(a->file_fd,buf + o,(size_t)(n - o));
+			if (w > 0) o += w;
+			else if (w < 0 && errno == EINTR) continue;
+			else break;	/* disk full or similar: drop */
+		}
+	}
+	close(a->pipe_r);
+	close(a->file_fd);
+	delete a;
+	log_relay_threads--;
+	return NULL;
+}
+
+/* fopen(path,"wb") for a log written through the relay; falls back to a plain file */
+static FILE *log_relay_fopen(const char *path) {
+	int fd = open(path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644);
+	int p[2];
+	if (fd < 0) return NULL;
+	if (pipe2(p,O_CLOEXEC) != 0) { FILE *f = fdopen(fd,"wb"); if (f) setbuf(f,NULL); return f; }
+	fcntl(p[1],F_SETPIPE_SZ,1024*1024);
+	fcntl(p[1],F_SETFL,fcntl(p[1],F_GETFL) | O_NONBLOCK);
+
+	log_relay_args *a = new log_relay_args;
+	a->pipe_r = p[0];
+	a->file_fd = fd;
+	pthread_t t;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+	log_relay_threads++;
+	if (pthread_create(&t,&attr,log_relay_proc,a) != 0) {
+		log_relay_threads--;
+		pthread_attr_destroy(&attr);
+		close(p[0]); close(p[1]); delete a;
+		FILE *f = fdopen(fd,"wb"); if (f) setbuf(f,NULL); return f;
+	}
+	pthread_attr_destroy(&attr);
+	FILE *f = fdopen(p[1],"wb");
+	if (f == NULL) { close(p[1]); return NULL; }	/* the thread sees EOF and closes the file */
+	setbuf(f,NULL);	/* every line goes to the pipe at once */
+	return f;
+}
+
+/* at exit: give the log threads time to finish writing (the disk may be slow) */
+static void log_relay_wait(void) {
+	for (int i=0;i < 1000 && log_relay_threads > 0;i++) usleep(10000);	/* at most 10 s */
+}
+
 static void stderr_relay_stop(void) {
 	if (stderr_real_fd < 0) return;
 	fflush(stderr);
@@ -271,8 +338,9 @@ static void stderr_relay_start(void) {
 	struct stat st;
 	int p[2];
 
-	/* only a terminal, pipe or socket can block on a reader; a file or /dev/null cannot */
-	if (fstat(2,&st) != 0 || !(isatty(2) || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)))
+	/* a terminal or pipe can block on its reader, and a file on a busy ext4 disk blocks on
+	 * the journal (each write updates the file times); only /dev/null and the like cannot */
+	if (fstat(2,&st) != 0 || (S_ISCHR(st.st_mode) && !isatty(2)))
 		return;
 	if (pipe2(p,O_CLOEXEC) != 0) return;
 	fcntl(p[1],F_SETPIPE_SZ,1024*1024);
@@ -1278,7 +1346,7 @@ static void open_avi_file() {
 
 	assert(AVI_logfile == NULL);
 	string logname = avi_file + ".log";
-	AVI_logfile = fopen(logname.c_str(),"wb");
+	AVI_logfile = log_relay_fopen(logname.c_str());
 	stall_count = 0;
 	stall_total = stall_max = 0;
 	avi_lone_base[0] = lone_pairer.lone;
@@ -4068,6 +4136,7 @@ int main(int argc,char **argv) {
 	strcpy(v4l_devname,"");
 
 	stderr_relay_start();
+	atexit(log_relay_wait);	/* runs before stderr_relay_stop (atexit is last in, first out) */
 
 	if (parse_argv(argc,argv))
 		return 1;
