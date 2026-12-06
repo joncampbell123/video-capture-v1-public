@@ -44,20 +44,20 @@ avicutter_CXXFLAGS = -std=gnu++0x -D_FILE_OFFSET_BITS=64
 avicutter_LDADD = -lm
 
 # capture sub-process
-capture_v4l_SOURCES = capture_v4l.cpp lone_fields.h now.c avi_writer.c avi_reader.c avi_rw_iobuf.c riff.c
+capture_v4l_SOURCES = capture_v4l.cpp lone_fields.h pulse_audio.cpp pulse_audio.h now.c avi_writer.c avi_reader.c avi_rw_iobuf.c riff.c
 
 lone_field_test_SOURCES = lone_field_test.cpp lone_fields.h
 capture_v4l_CFLAGS = $(GTK_CFLAGS) -D_FILE_OFFSET_BITS=64
-capture_v4l_CXXFLAGS = $(GTK_CFLAGS) -D_FILE_OFFSET_BITS=64
+capture_v4l_CXXFLAGS = $(GTK_CFLAGS) $(PULSE_CFLAGS) -D_FILE_OFFSET_BITS=64
 capture_v4l_LDFLAGS = -pthread
-capture_v4l_LDADD = $(GTK_LIBS) -lrt -lavcodec -lavutil -lasound
+capture_v4l_LDADD = $(GTK_LIBS) $(PULSE_LIBS) -lrt -lavcodec -lavutil -lasound
 
 # main app
-videocap_SOURCES = videocap.cpp now.c avi_writer.c avi_reader.c avi_rw_iobuf.c riff.c
+videocap_SOURCES = videocap.cpp pulse_audio.cpp pulse_audio.h now.c avi_writer.c avi_reader.c avi_rw_iobuf.c riff.c
 videocap_CFLAGS = $(GTK_CFLAGS) -D_FILE_OFFSET_BITS=64
-videocap_CXXFLAGS = $(GTK_CFLAGS) -D_FILE_OFFSET_BITS=64
+videocap_CXXFLAGS = $(GTK_CFLAGS) $(PULSE_CFLAGS) -D_FILE_OFFSET_BITS=64
 videocap_LDFLAGS = -pthread
-videocap_LDADD = $(GTK_LIBS) -lXv -lrt -lX11 -lXext -lasound
+videocap_LDADD = $(GTK_LIBS) $(PULSE_LIBS) -lXv -lrt -lX11 -lXext -lasound
 
 install-exec-hook:
 

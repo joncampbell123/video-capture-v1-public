@@ -57,6 +57,7 @@
 #include "live_feed.h"
 #include "vgafont.h"
 #include "now.h"
+#include "pulse_audio.h"
 
 using namespace std;
 
@@ -4253,6 +4254,38 @@ static gint alsa_dropdown_populate_and_select(GtkWidget *listbox,GtkListStore *l
 		fprintf(stderr,"WARNING: Unable to enumerate ALSA\n");
 	}
 
+	/* PulseAudio sources, only if a server is running */
+	std::vector<pulseaudio::Device> pdev;
+	if (pulseaudio::list_devices(true,pdev)) {
+		const std::string &cur = CurrentInputObj()->audio_device;
+
+		gtk_list_store_append(list, &iter);
+		gtk_list_store_set(list, &iter, /*column*/0, "pulse:default", /*column*/1, "PulseAudio: default source", -1);
+		if (active < 0 && cur == "pulse:default") active = count;
+		count++;
+
+		gtk_list_store_append(list, &iter);
+		gtk_list_store_set(list, &iter, /*column*/0, "pulse:capture-card", /*column*/1, "PulseAudio: capture card's own audio (auto-detect)", -1);
+		if (active < 0 && cur == "pulse:capture-card") active = count;
+		count++;
+
+		for (auto &d : pdev) {
+			const std::string name = std::string(pulseaudio::prefix) + d.name;
+			const std::string desc = std::string("PulseAudio: ") + d.description;
+			gtk_list_store_append(list, &iter);
+			gtk_list_store_set(list, &iter, /*column*/0, name.c_str(), /*column*/1, desc.c_str(), -1);
+			if (active < 0 && cur == name) active = count;
+			count++;
+		}
+	}
+
+	/* keep a device that is not listed (unplugged, PulseAudio not running, or typed into videocap.ini) */
+	if (active < 0) {
+		gtk_list_store_append(list, &iter);
+		gtk_list_store_set(list, &iter, /*column*/0, CurrentInputObj()->audio_device.c_str(), /*column*/1, "(not available now)", -1);
+		active = count;
+	}
+
 	return active;
 }
 
@@ -4298,10 +4331,28 @@ static gint alsa_listen_dropdown_populate_and_select(GtkListStore *list) {
 		fprintf(stderr,"WARNING: Unable to enumerate ALSA\n");
 	}
 
-	/* keep a device that is not listed (unplugged, or typed into videocap.ini) */
+	/* PulseAudio sinks, only if a server is running */
+	std::vector<pulseaudio::Device> pdev;
+	if (pulseaudio::list_devices(false,pdev)) {
+		gtk_list_store_append(list, &iter);
+		gtk_list_store_set(list, &iter, /*column*/0, "pulse:default", /*column*/1, "PulseAudio: default output", -1);
+		if (active < 0 && cfg_audio_monitor_device == "pulse:default") active = count;
+		count++;
+
+		for (auto &d : pdev) {
+			const std::string name = std::string(pulseaudio::prefix) + d.name;
+			const std::string desc = std::string("PulseAudio: ") + d.description;
+			gtk_list_store_append(list, &iter);
+			gtk_list_store_set(list, &iter, /*column*/0, name.c_str(), /*column*/1, desc.c_str(), -1);
+			if (active < 0 && cfg_audio_monitor_device == name) active = count;
+			count++;
+		}
+	}
+
+	/* keep a device that is not listed (unplugged, PulseAudio not running, or typed into videocap.ini) */
 	if (active < 0) {
 		gtk_list_store_append(list, &iter);
-		gtk_list_store_set(list, &iter, /*column*/0, cfg_audio_monitor_device.c_str(), /*column*/1, "(not listed by ALSA)", -1);
+		gtk_list_store_set(list, &iter, /*column*/0, cfg_audio_monitor_device.c_str(), /*column*/1, "(not available now)", -1);
 		active = count;
 	}
 

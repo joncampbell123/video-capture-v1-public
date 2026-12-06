@@ -43,6 +43,23 @@ if test "x$with_gtk2" = xyes; then
 fi
 PKG_CHECK_MODULES([ALSA], [alsa])
 
+# PulseAudio (optional): capture and monitor through a PulseAudio or pipewire-pulse server
+AC_ARG_WITH([pulseaudio],
+  AS_HELP_STRING([--without-pulseaudio], [build without PulseAudio support (ALSA only)]),
+  [], [with_pulseaudio=check])
+have_pulseaudio=no
+if test "x$with_pulseaudio" != xno; then
+  PKG_CHECK_MODULES([PULSE], [libpulse libpulse-simple],
+    [have_pulseaudio=yes
+     PULSE_CFLAGS="$PULSE_CFLAGS -DHAVE_PULSEAUDIO=1"],
+    [if test "x$with_pulseaudio" = xyes; then
+       AC_MSG_ERROR([--with-pulseaudio given but libpulse-dev was not found])
+     fi
+     AC_MSG_WARN([libpulse-dev not found, building without PulseAudio support])])
+fi
+AC_MSG_CHECKING([for PulseAudio support])
+AC_MSG_RESULT([$have_pulseaudio])
+
 # which FFMPEG to use
 # TODO: --with-ffmpegext or some way for the builder to say we should use the system-wide FFMPEG instead
 

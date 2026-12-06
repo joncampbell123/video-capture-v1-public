@@ -55,6 +55,7 @@ using namespace std;
 #include <vector>
 #include <atomic>
 #include "lone_fields.h"
+#include "pulse_audio.h"
 #include <algorithm>
 #include <string>
 
@@ -372,6 +373,13 @@ static bool             async_io = false;
 static double			avi_audio_err = 0;
 static snd_pcm_hw_params_t*	alsa_hw_params = NULL;
 static snd_pcm_t*		alsa_pcm = NULL;
+static pulseaudio::Capture	pulse_cap;	/* audio capture from PulseAudio ("pulse:..." device) instead of ALSA */
+static unsigned long long	pulse_cap_overrun = 0;	/* overrun frames already reported */
+
+/* audio is being captured, from ALSA or PulseAudio */
+static inline bool audio_capture_open() {
+	return alsa_pcm != NULL || pulse_cap.is_open();
+}
 
 /* audio monitor: play the captured audio out to a sound card while capturing */
 static bool			audio_monitor = false;			/* user wants to listen */
@@ -1766,9 +1774,12 @@ static void help() {
 	fprintf(stderr,"    -index <N>                             Which Video4linux capture source to use\n");
 	fprintf(stderr,"    -path <path>                           Where to capture to\n");
 	fprintf(stderr,"    -audio-device <device>                 ALSA device to capture from, 'auto' (ALSA default),\n");
-	fprintf(stderr,"                                           or 'capture-card' (the capture card's own ALSA device)\n");
+	fprintf(stderr,"                                           or 'capture-card' (the capture card's own ALSA device).\n");
+	fprintf(stderr,"                                           PulseAudio: 'pulse:default', 'pulse:capture-card' or\n");
+	fprintf(stderr,"                                           'pulse:<source name>'%s\n",pulseaudio::available() ? "" : " (not in this build)");
 	fprintf(stderr,"    -monitor                               Play the captured audio to the monitor device\n");
-	fprintf(stderr,"    -monitor-device <device>               ALSA playback device for -monitor (default 'default')\n");
+	fprintf(stderr,"    -monitor-device <device>               ALSA playback device for -monitor (default 'default'),\n");
+	fprintf(stderr,"                                           or 'pulse:default' / 'pulse:<sink name>' for PulseAudio\n");
 	fprintf(stderr,"    -shm <name>                            Live feed shm name\n");
 	fprintf(stderr,"    -shm-size <n>                          Shared memory size (in MB)\n");
 	fprintf(stderr,"    -auto-open-avi <n>                     Whether to auto-open AVI output on V4L device\n");
@@ -2182,7 +2193,8 @@ void capture_vbi_open(void) {
 /* ------------------------------------------------------------------------------
  * Audio monitor
  *
- * The captured audio is copied to an ALSA playback device so the user can listen
+ * The captured audio is copied to an ALSA playback device (or a PulseAudio sink if the
+ * monitor device is "pulse:...") so the user can listen
  * for problems during capture. Recording never depends on it: the capture loop only
  * copies samples into a small ring buffer (monitor_push, never blocks), and a
  * separate thread writes them to the sound card. A sound server (PulseAudio's ALSA
@@ -2223,7 +2235,69 @@ static void monitor_prefill(snd_pcm_t *pcm,snd_pcm_uframes_t buffer) {
 	}
 }
 
+/* take up to max frames from the ring (monitor thread). 0 if asked to quit. */
+static size_t monitor_take(int16_t *tmp,size_t max) {
+	size_t n = 0;
+
+	pthread_mutex_lock(&mon_mutex);
+	while (mon_ring_fill == 0 && !mon_quit) {
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME,&ts);
+		ts.tv_nsec += 100000000L;
+		if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+		pthread_cond_timedwait(&mon_cond,&mon_mutex,&ts);
+	}
+	if (!mon_quit) {
+		size_t tail = (mon_ring_head + mon_ring_frames - mon_ring_fill) % mon_ring_frames;
+		n = std::min(mon_ring_fill,max);
+		for (size_t i=0;i < n;i++) {
+			memcpy(tmp + (i * (size_t)mon_channels),mon_ring + (tail * (size_t)mon_channels),sizeof(int16_t) * (size_t)mon_channels);
+			if (++tail == mon_ring_frames) tail = 0;
+		}
+		mon_ring_fill -= n;
+	}
+	pthread_mutex_unlock(&mon_mutex);
+	return n;
+}
+
+/* monitor to a PulseAudio sink ("pulse:..." monitor device). The server keeps the
+ * latency near 100 ms and plays silence by itself if the capture side runs dry. */
+static void *monitor_thread_pulse() {
+	pulseaudio::Playback pb;
+	const string sink = pulseaudio::device_of(mon_device);
+	const size_t chunk = (size_t)std::max(1,mon_rate / 100); /* 10 ms */
+	std::vector<int16_t> tmp(chunk * (size_t)mon_channels);
+	string err;
+
+	if (!pb.open(sink,(unsigned int)mon_rate,(unsigned int)mon_channels,100,err)) {
+		fprintf(stderr,"Audio monitor: cannot open PulseAudio sink '%s', %s\n",sink.empty() ? "(default)" : sink.c_str(),err.c_str());
+		mon_failed = true;
+		mon_done = true;
+		return NULL;
+	}
+	fprintf(stderr,"Audio monitor: playing to PulseAudio sink '%s', %dHz\n",sink.empty() ? "(default)" : sink.c_str(),mon_rate);
+
+	while (!mon_quit) {
+		size_t n = monitor_take(tmp.data(),chunk);
+		if (n == 0) continue;
+		if (!pb.write(tmp.data(),n,err)) { /* blocking: paced by the server */
+			fprintf(stderr,"Audio monitor: PulseAudio playback error %s, closing\n",err.c_str());
+			pb.close();
+			mon_failed = true;
+			mon_done = true;
+			return NULL;
+		}
+	}
+
+	pb.close();
+	mon_done = true;
+	return NULL;
+}
+
 static void *monitor_thread_proc(void *arg) {
+	if (pulseaudio::is_pulse_name(mon_device))
+		return monitor_thread_pulse();
+
 	snd_pcm_t *pcm = NULL;
 	snd_pcm_uframes_t buffer = 0,period = 0;
 	int16_t *tmp = NULL;
@@ -2273,27 +2347,8 @@ static void *monitor_thread_proc(void *arg) {
 	need_prefill = true;
 
 	while (!mon_quit) {
-		size_t n = 0;
-
 		/* take up to one period from the ring */
-		pthread_mutex_lock(&mon_mutex);
-		while (mon_ring_fill == 0 && !mon_quit) {
-			struct timespec ts;
-			clock_gettime(CLOCK_REALTIME,&ts);
-			ts.tv_nsec += 100000000L;
-			if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-			pthread_cond_timedwait(&mon_cond,&mon_mutex,&ts);
-		}
-		if (!mon_quit) {
-			size_t tail = (mon_ring_head + mon_ring_frames - mon_ring_fill) % mon_ring_frames;
-			n = std::min(mon_ring_fill,tmp_frames);
-			for (size_t i=0;i < n;i++) {
-				memcpy(tmp + (i * (size_t)mon_channels),mon_ring + (tail * (size_t)mon_channels),sizeof(int16_t) * (size_t)mon_channels);
-				if (++tail == mon_ring_frames) tail = 0;
-			}
-			mon_ring_fill -= n;
-		}
-		pthread_mutex_unlock(&mon_mutex);
+		size_t n = monitor_take(tmp,tmp_frames);
 		if (mon_quit || n == 0) continue;
 
 		if (need_prefill) {
@@ -2391,7 +2446,7 @@ static void monitor_update_state() {
 	if (mon_running && mon_done) /* the thread gave up (device error) */
 		monitor_stop();
 
-	if (audio_monitor && alsa_pcm != NULL)
+	if (audio_monitor && audio_capture_open())
 		monitor_start();
 	else
 		monitor_stop();
@@ -2474,9 +2529,11 @@ static bool usb_interface_name(const string &b) {
 }
 
 /* returns an ALSA device name such as "plughw:CARD=GVUSB2,DEV=0", or "" if none */
-static string alsa_device_for_v4l(const char *devname) {
+static string alsa_device_for_v4l(const char *devname,int *card_out = NULL) {
 	struct stat st;
 	char tmp[256];
+
+	if (card_out != NULL) *card_out = -1;
 
 	if (devname == NULL || stat(devname,&st) != 0 || !S_ISCHR(st.st_mode)) return string();
 
@@ -2524,6 +2581,7 @@ static string alsa_device_for_v4l(const char *devname) {
 	closedir(d);
 
 	if (best_card < 0) return string();
+	if (card_out != NULL) *card_out = best_card;
 
 	/* the card's first capture PCM device */
 	int best_pcm = -1;
@@ -2593,6 +2651,11 @@ void close_v4l() {
 	if (alsa_pcm != NULL) {
 		snd_pcm_close(alsa_pcm);
 		alsa_pcm = NULL;
+	}
+	if (pulse_cap.is_open()) {
+		const unsigned long long lost = pulse_cap.overrun_frames();
+		pulse_cap.close();
+		if (lost != 0) fprintf(stderr,"PulseAudio capture closed (%llu frames lost to overruns)\n",lost);
 	}
 
 	if (v4l_fd >= 0) {
@@ -3368,7 +3431,35 @@ parm_done:
 	if (capture_vbi && vbi_fd < 0)
 		capture_vbi_open();
 
-	if (!audio_device.empty()) {
+	if (!audio_device.empty() && pulseaudio::is_pulse_name(audio_device)) {
+		/* PulseAudio source. The server converts to 48kHz S16 stereo. */
+		const unsigned int rate = 48000;
+		string src = pulseaudio::device_of(audio_device),err;
+
+		if (src == "capture-card") {
+			/* the PulseAudio source of the capture card's own ALSA card */
+			int card = -1;
+			alsa_device_for_v4l(v4l_devname,&card);
+			src = pulseaudio::source_for_alsa_card(card);
+			if (!src.empty())
+				fprintf(stderr,"Audio: using the capture card's PulseAudio source '%s' (ALSA card %d) for %s\n",src.c_str(),card,v4l_devname);
+			else if (card >= 0)
+				fprintf(stderr,"Audio: no PulseAudio source for ALSA card %d of %s, using the default source\n",card,v4l_devname);
+			else
+				fprintf(stderr,"Audio: no sound card found for %s, using the default PulseAudio source\n",v4l_devname);
+		}
+
+		if (!pulse_cap.open(src,rate,2,err)) {
+			fprintf(stderr,"Failed to open PulseAudio source '%s', %s\n",src.empty() ? "(default)" : src.c_str(),err.c_str());
+			goto fail;
+		}
+		fprintf(stderr,"PulseAudio: capturing from '%s', %uHz stereo\n",src.empty() ? "(default)" : src.c_str(),rate);
+		pulse_cap_overrun = 0;
+
+		audio_rate = rate;
+		audio_channels = 2;
+	}
+	else if (!audio_device.empty()) {
 		const char *name;
 		int err;
 
@@ -4840,8 +4931,29 @@ int main(int argc,char **argv) {
 		update_now_time();
 		loop_audio = monoNOW;
 
-		/* ALSA audio */
-		if (alsa_pcm != NULL) {
+		/* PulseAudio capture: report overruns, give up if the server went away */
+		if (pulse_cap.is_open()) {
+			const unsigned long long lost = pulse_cap.overrun_frames();
+			if (lost != pulse_cap_overrun) {
+				double tt = monoNOW - avi_file_start_monotime;
+				if (tt < 0) tt = 0;
+				fprintf(stderr,"PulseAudio capture overrun at %.3f, %llu frames lost\n",tt,lost - pulse_cap_overrun);
+				if (AVI_logfile != NULL)
+					fprintf(AVI_logfile,"PulseAudio capture overrun at %.3f, %llu frames lost\n",tt,lost - pulse_cap_overrun);
+				pulse_cap_overrun = lost;
+			}
+			if (pulse_cap.failed() && pulse_cap.avail() == 0) {
+				fprintf(stderr,"PulseAudio capture failed, %s. Audio capture stopped.\n",pulse_cap.error().c_str());
+				if (AVI_logfile != NULL)
+					fprintf(AVI_logfile,"PulseAudio capture failed, %s. Audio capture stopped.\n",pulse_cap.error().c_str());
+				monitor_stop();
+				pulse_cap.close();
+			}
+		}
+
+		/* ALSA or PulseAudio audio */
+		if (audio_capture_open()) {
+			const bool pulse = pulse_cap.is_open();
 			int err;
 			snd_pcm_sframes_t min_avail = (snd_pcm_sframes_t)(audio_rate / 30);
 			snd_pcm_sframes_t avail=0,delay=0;
@@ -4856,7 +4968,13 @@ int main(int argc,char **argv) {
 			aud_mon = monoNOW_now();
 
 			/* So ALSA, how much is waiting for us? */
-			err = snd_pcm_avail_delay(alsa_pcm, &avail, &delay);
+			if (pulse) {
+				avail = (snd_pcm_sframes_t)pulse_cap.avail();
+				err = 0;
+			}
+			else {
+				err = snd_pcm_avail_delay(alsa_pcm, &avail, &delay);
+			}
 			aud_avail = monoNOW_now();
 
 			/* ALSA thinks in "frames" not bytes.
@@ -4871,7 +4989,13 @@ int main(int argc,char **argv) {
                 }
 
 				max = sizeof(fmp4_temp) / sizeof(int16_t) / audio_channels;
-				done = snd_pcm_readi(alsa_pcm, fmp4_temp, max);
+				if (pulse) {
+					done = (snd_pcm_sframes_t)pulse_cap.read((int16_t*)fmp4_temp, max);
+					if (done == 0) done = -EAGAIN;
+				}
+				else {
+					done = snd_pcm_readi(alsa_pcm, fmp4_temp, max);
+				}
 				aud_read = monoNOW_now();
 
 				if (done > 0) {
@@ -4880,6 +5004,10 @@ int main(int argc,char **argv) {
 
 					if (avail < done)
 						avail = done;
+
+					/* PulseAudio: samples still in the server were captured earlier still */
+					if (pulse)
+						avail += (snd_pcm_sframes_t)pulse_cap.latency_frames();
 
 					// metering
 					for (unsigned int samp=0;samp < (unsigned int)done;samp++) {

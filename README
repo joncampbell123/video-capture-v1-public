@@ -11,6 +11,26 @@ Runtime requirements:
  - Glib, pango, freetype
  - FFMPEG 2.5.x or higher
  - FFMPEG must have been compiled with support for libx264 (open source H.264 encoder)
+ - ALSA (libasound)
+ - PulseAudio client library (libpulse), optional: needed for PulseAudio devices. Works
+   with PulseAudio and with PipeWire's PulseAudio server (Ubuntu, Linux Mint). Build with
+   libpulse-dev installed; "./configure --without-pulseaudio" builds an ALSA-only program.
+
+Audio devices:
+
+ Configuration -> Audio capture settings lists the ALSA devices, and, if a PulseAudio (or
+ pipewire-pulse) server is running, the PulseAudio sources (capture) and sinks (Listen to
+ Audio) too, marked "PulseAudio:". Without a running server only ALSA devices are listed.
+ The program never starts a sound server itself.
+
+ Device names in videocap.ini and on the capture_v4l command line:
+   capture-card .......................... the capture card's own ALSA device (auto-detect)
+   default, hw:..., plughw:... ........... ALSA devices
+   pulse:default ......................... the PulseAudio default source / output
+   pulse:capture-card .................... the PulseAudio source of the capture card's own
+                                           sound device (auto-detect)
+   pulse:<name> .......................... a PulseAudio source or sink by name
+                                           (pactl list short sources / sinks)
 
 Also recommended:
 
